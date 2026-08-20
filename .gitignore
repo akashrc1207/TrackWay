@@ -27,3 +27,4 @@ flutter_app_old/
 .env
 .DS_Store
 Thumbs.db
+trackway_app/*.png

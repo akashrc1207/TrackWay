@@ -9,6 +9,7 @@ urlpatterns = [
     path("bus-stops/", views.bus_stop_list, name="bus-stop-list"),
     path("gps/", views.gps_list, name="gps-list"),
     path("gps/update/", views.gps_update, name="gps-update"),
+    path("gps/upload_batch/", views.gps_upload_batch, name="gps-upload-batch"),
     path("gps/latest/<int:bus_id>/", views.latest_gps, name="latest-gps"),
     path("routes/<int:route_id>/details/", views.route_details, name="route-details"),
     path("search/", views.search_bus, name="search-bus"),

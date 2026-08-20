@@ -1,5 +1,6 @@
 from django.db import models
 from django.contrib.auth.models import User
+from django.utils import timezone
 
 
 class Route(models.Model):
@@ -51,6 +52,11 @@ class Driver(models.Model):
         return self.user.get_full_name() or self.user.username
 
 class Journey(models.Model):
+    DIRECTION_CHOICES = [
+        ('FORWARD', 'Forward'),
+        ('REVERSE', 'Reverse'),
+    ]
+
     bus = models.ForeignKey(Bus, on_delete=models.CASCADE)
     driver = models.ForeignKey(Driver, on_delete=models.CASCADE)
 
@@ -58,22 +64,35 @@ class Journey(models.Model):
     end_time = models.DateTimeField(null=True, blank=True)
 
     is_active = models.BooleanField(default=True)
+    direction = models.CharField(max_length=10, choices=DIRECTION_CHOICES, default='FORWARD')
 
     def __str__(self):
-        return f"{self.bus.bus_number} - {self.start_time}"
+        return f"{self.bus.bus_number} - {self.direction} - {self.start_time}"
 
 class GPSLog(models.Model):
     bus = models.ForeignKey(Bus, on_delete=models.CASCADE)
     journey = models.ForeignKey(
-    Journey,
-    on_delete=models.CASCADE,
-    null=True,
-    blank=True
-)
+        Journey,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True
+    )
     latitude = models.FloatField()
     longitude = models.FloatField()
     speed = models.FloatField()
-    timestamp = models.DateTimeField(auto_now_add=True)
+    heading = models.FloatField(null=True, blank=True)
+    accuracy = models.FloatField(null=True, blank=True)
+    device_record_id = models.CharField(max_length=100, null=True, blank=True, db_index=True)
+    captured_at = models.DateTimeField(default=timezone.now, db_index=True)
+    received_at = models.DateTimeField(default=timezone.now)
+    timestamp = models.DateTimeField(default=timezone.now, db_index=True)
+
+    def save(self, *args, **kwargs):
+        if self.captured_at and (not self.timestamp or self.timestamp == self.captured_at):
+            self.timestamp = self.captured_at
+        elif self.timestamp and not self.captured_at:
+            self.captured_at = self.timestamp
+        super().save(*args, **kwargs)
 
     def __str__(self):
-        return f"{self.bus.bus_number} - {self.timestamp}"
+        return f"{self.bus.bus_number} - {self.timestamp}"

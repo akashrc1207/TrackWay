@@ -73,27 +73,29 @@ class LoginScreen extends StatelessWidget {
     return Scaffold(
       backgroundColor: AppTheme.bgMint,
       body: SafeArea(
-        child: Column(
-          children: [
-            // Top Server Settings Action Bar
-            Padding(
-              padding: const EdgeInsets.only(right: 16.0, top: 8.0),
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: IconButton(
-                  icon: const Icon(Icons.settings_rounded, color: AppTheme.primaryEmerald, size: 28),
-                  tooltip: "Configure Server IP / Host",
-                  onPressed: () => _showServerConfigDialog(context),
+        child: SingleChildScrollView(
+          physics: const BouncingScrollPhysics(),
+          padding: const EdgeInsets.only(bottom: 24.0),
+          child: Column(
+            children: [
+              // Top Server Settings Action Bar
+              Padding(
+                padding: const EdgeInsets.only(right: 16.0, top: 8.0),
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: IconButton(
+                    icon: const Icon(Icons.settings_rounded, color: AppTheme.primaryEmerald, size: 28),
+                    tooltip: "Configure Server IP / Host",
+                    onPressed: () => _showServerConfigDialog(context),
+                  ),
                 ),
               ),
-            ),
 
-            // Emerald Banner Header
-            Expanded(
-              flex: 5,
-              child: Container(
+              // Emerald Banner Header
+              Container(
                 width: double.infinity,
                 margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                padding: const EdgeInsets.symmetric(vertical: 36.0, horizontal: 20.0),
                 decoration: BoxDecoration(
                   gradient: const LinearGradient(
                     begin: Alignment.topLeft,
@@ -155,13 +157,12 @@ class LoginScreen extends StatelessWidget {
                   ],
                 ),
               ),
-            ),
 
-            // Mode Selector Options
-            Expanded(
-              flex: 4,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 16.0),
+              const SizedBox(height: 16),
+
+              // Mode Selector Options
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 12.0),
                 child: Column(
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -239,8 +240,8 @@ class LoginScreen extends StatelessWidget {
                   ],
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

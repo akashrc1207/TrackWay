@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import datetime
 from typing import Dict, Any, Optional
+from django.utils import timezone
 
 logger = logging.getLogger(__name__)
 
@@ -233,7 +234,7 @@ def predict_eta_with_ml(current_lat: float, current_lng: float, current_speed_km
         resolved_direction = "return" if direction_flag == 1 else "forward"
         predictor = get_v5_predictor(bus_id=bus_id, direction=resolved_direction)
         if predictor is not None:
-            now_iso = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            now_iso = timezone.now().isoformat()
             speed_mps = max(0.0, current_speed_kmh / 3.6)
             res = predictor.update(
                 timestamp=now_iso,
@@ -263,7 +264,7 @@ def predict_eta_with_ml(current_lat: float, current_lng: float, current_speed_km
                 stops_remaining = abs(target_stop_id - closest_stop)
                 total_stops = len(ROUTE_STOPS)
                 route_progress = round((total_stops - closest_stop) / float(total_stops) if direction_flag == 1 else closest_stop / float(total_stops), 4)
-                now = datetime.now()
+                now = timezone.now()
                 time_of_day_min = now.hour * 60 + now.minute
 
                 import pandas as pd

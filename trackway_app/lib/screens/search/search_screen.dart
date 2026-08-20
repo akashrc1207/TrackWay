@@ -137,7 +137,10 @@ class _SearchScreenState extends State<SearchScreen> {
                                 onPressed: () {
                                   Navigator.of(context).push(
                                     MaterialPageRoute(
-                                      builder: (_) => TrackingScreen(busId: bus.id),
+                                      builder: (_) => TrackingScreen(
+                                        busId: bus.id,
+                                        isInitialActive: bus.activeJourney,
+                                      ),
                                     ),
                                   );
                                 },

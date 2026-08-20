@@ -1,10 +1,10 @@
 /// Centralized Configuration Constants for TrackWay Flutter App
 class AppConfig {
   /// GPS position polling interval for passenger tracking screen (milliseconds)
-  static const int gpsPollIntervalMs = 2500;
+  static const int gpsPollIntervalMs = 2000;
 
-  /// ETA recalculation polling interval for passenger tracking screen (milliseconds)
-  static const int etaRefreshIntervalMs = 25000;
+  /// ETA recalculation & stop status polling interval for passenger tracking screen (milliseconds)
+  static const int etaRefreshIntervalMs = 3000;
 
   /// Maximum acceptable GPS accuracy in meters.
   /// Readings with accuracy worse than this will be rejected.

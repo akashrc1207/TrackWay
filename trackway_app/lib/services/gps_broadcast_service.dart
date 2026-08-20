@@ -7,6 +7,7 @@ import '../config/app_config.dart';
 import '../models/route_details.dart';
 import 'api_service.dart';
 import 'location_permission_service.dart';
+import 'offline_gps_queue_service.dart';
 
 class GpsBroadcastService extends ChangeNotifier {
   static final GpsBroadcastService _instance = GpsBroadcastService._internal();
@@ -94,7 +95,7 @@ class GpsBroadcastService extends ChangeNotifier {
 
   void _startTimer() {
     _timer?.cancel();
-    _timer = Timer.periodic(const Duration(seconds: 4), (_) {
+    _timer = Timer.periodic(const Duration(seconds: 2), (_) {
       sendGps();
     });
   }
@@ -105,7 +106,7 @@ class GpsBroadcastService extends ChangeNotifier {
     try {
       final permissionResult = await ensureLocationPermission();
       if (!permissionResult.granted) {
-        debugPrint("Location permission unavailable: ${permissionResult.errorMessage}. Skipping upload.");
+        debugPrint("[GPS_DEBUG] Location permission unavailable: ${permissionResult.errorMessage}. Skipping upload.");
         return;
       }
 
@@ -114,32 +115,38 @@ class GpsBroadcastService extends ChangeNotifier {
         position = await Geolocator.getCurrentPosition(
           locationSettings: const LocationSettings(
             accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 10),
+            timeLimit: Duration(seconds: 4),
           ),
         );
       } catch (e) {
-        debugPrint("getCurrentPosition failed ($e), falling back to last known position.");
+        debugPrint("[GPS_DEBUG] getCurrentPosition failed ($e), falling back to last known position.");
         try {
           position = await Geolocator.getLastKnownPosition();
         } catch (e2) {
-          debugPrint("Geolocator last-known position check error: $e2");
+          debugPrint("[GPS_DEBUG] Geolocator last-known position check error: $e2");
         }
       }
 
       if (position == null) {
-        debugPrint("No real GPS position available. Skipping upload.");
+        debugPrint("[GPS_DEBUG] No real GPS position available. Skipping upload.");
         return;
       }
 
+      final nowTs = DateTime.now();
+      final ageSec = nowTs.difference(position.timestamp).inMilliseconds / 1000.0;
+
       debugPrint(
-        "GPS: lat=${position.latitude}, "
+        "[GPS_DEBUG] raw lat=${position.latitude}, "
         "lng=${position.longitude}, "
-        "accuracy=${position.accuracy}"
+        "accuracy=${position.accuracy.toStringAsFixed(1)}m, "
+        "speed=${position.speed.toStringAsFixed(1)}m/s, "
+        "heading=${position.heading.toStringAsFixed(1)}°, "
+        "age=${ageSec.toStringAsFixed(1)}s"
       );
 
       // 1. Accuracy Check
       if (position.accuracy > AppConfig.maxGpsAccuracyMeters) {
-        debugPrint("Rejecting GPS log: Low accuracy (${position.accuracy.toStringAsFixed(1)}m > ${AppConfig.maxGpsAccuracyMeters}m)");
+        debugPrint("[GPS_DEBUG] Rejected GPS: Low accuracy (${position.accuracy.toStringAsFixed(1)}m > ${AppConfig.maxGpsAccuracyMeters}m)");
         return;
       }
 
@@ -155,12 +162,13 @@ class GpsBroadcastService extends ChangeNotifier {
 
         if (dtSec > 0 && dtSec <= 120.0 && distMeters <= 10000.0) {
           final impliedSpeedKmh = (distMeters / dtSec) * 3.6;
+          debugPrint("[GPS_DEBUG] dist=${distMeters.toStringAsFixed(1)}m, dt=${dtSec.toStringAsFixed(1)}s, impliedSpeed=${impliedSpeedKmh.toStringAsFixed(1)}km/h");
           if (impliedSpeedKmh > AppConfig.maxSpeedKmh) {
-            debugPrint("Rejecting GPS log: Implied speed impossible (${impliedSpeedKmh.toStringAsFixed(1)} km/h > ${AppConfig.maxSpeedKmh} km/h)");
+            debugPrint("[GPS_DEBUG] Rejected GPS: Implied speed impossible (${impliedSpeedKmh.toStringAsFixed(1)} km/h > ${AppConfig.maxSpeedKmh} km/h)");
             return;
           }
           if (dtSec <= 3.5 && distMeters > AppConfig.maxJumpMetersPer3Sec) {
-            debugPrint("Rejecting GPS log: Distance jump impossible (${distMeters.toStringAsFixed(1)}m > ${AppConfig.maxJumpMetersPer3Sec}m in ${dtSec.toStringAsFixed(1)}s)");
+            debugPrint("[GPS_DEBUG] Rejected GPS: Distance jump impossible (${distMeters.toStringAsFixed(1)}m > ${AppConfig.maxJumpMetersPer3Sec}m in ${dtSec.toStringAsFixed(1)}s)");
             return;
           }
         }
@@ -169,13 +177,25 @@ class GpsBroadcastService extends ChangeNotifier {
       _lastValidPosition = position;
       _currentPosition = position;
       double rawSpeed = (position.speed.isNaN || position.speed.isInfinite || position.speed < 0) ? 0.0 : position.speed;
-      final speedKmh = rawSpeed * 3.6;
+      final speedKmh = double.parse((rawSpeed * 3.6).toStringAsFixed(1));
 
-      await _apiService.uploadGps(
+      final prefs = await SharedPreferences.getInstance();
+      final busId = prefs.getInt("selected_bus_id") ?? 1;
+
+      // REQUIREMENT 2: Every valid GPS sample MUST first be persisted locally on DRIVER DEVICE
+      await OfflineGpsQueueService.enqueue(
+        busId: busId,
+        journeyId: _activeJourneyId,
         latitude: position.latitude,
         longitude: position.longitude,
-        speed: double.parse(speedKmh.toStringAsFixed(1)),
+        speed: speedKmh,
+        accuracy: position.accuracy,
+        heading: position.heading,
+        capturedAt: position.timestamp,
       );
+
+      // REQUIREMENT 3 & 13: Attempt to flush queued records to backend
+      await OfflineGpsQueueService.flushQueue(_apiService);
 
       notifyListeners();
     } catch (e) {

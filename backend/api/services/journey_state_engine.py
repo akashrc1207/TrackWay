@@ -5,6 +5,7 @@ import math
 import logging
 from typing import Dict, Any, List, Tuple, Optional
 from datetime import datetime, timedelta
+from django.utils import timezone
 from django.core.cache import cache
 
 from .eta_service import haversine_distance, ROUTE_STOPS, closest_stop_id
@@ -64,20 +65,108 @@ def map_stops_to_polyline_segments(polyline: List[Dict[str, float]]) -> Dict[int
 
 
 def snap_point_to_polyline(
-    lat: float, lng: float, polyline: List[Dict[str, float]]
+    lat: float,
+    lng: float,
+    polyline: List[Dict[str, float]],
+    prev_seg_idx: Optional[int] = None,
+    direction_flag: int = 0,
+    bus_id: Optional[int] = None,
+    journey_id: Optional[int] = None,
+    dt_sec: Optional[float] = None,
 ) -> Tuple[float, float, int, float]:
     """
     Project (lat, lng) onto the nearest line segment of polyline.
+    Constrained by direction and previous segment index to avoid false jumps.
+    Never falls back to raw GPS for visual position. Enforces MAX_SPEED_KMH jump safety.
     Returns: (snapped_lat, snapped_lng, segment_index, min_dist_meters)
     """
     if not polyline:
         return lat, lng, 0, 0.0
 
+    total_pts = len(polyline)
+
+    # Reset prev_seg_idx if distance jump exceeds 2.5km (e.g. new trip or teleport)
+    if prev_seg_idx is not None and 0 <= prev_seg_idx < total_pts:
+        prev_pt = polyline[prev_seg_idx]
+        d_prev_m = haversine_distance(lat, lng, prev_pt["latitude"], prev_pt["longitude"]) * 1000.0
+        if d_prev_m > 2500.0:
+            logger.debug(f"[MAP_MATCH_DEBUG] Distance jump ({d_prev_m:.1f}m > 2500m) detected -> resetting prev_seg_idx")
+            prev_seg_idx = None
+
+    # Directional Monotonic Range with Strict Local Boundaries
+    # Polyline points are dense (<=20m apart), 60 segments is ~1.2km search window
+    if prev_seg_idx is not None:
+        if direction_flag == 1:
+            # Return leg (Cherupuzha -> Thaliparamba): index decreases (3723 -> 0)
+            start_i = max(0, prev_seg_idx - 60)
+            end_i = min(total_pts - 1, prev_seg_idx + 15)
+        else:
+            # Forward leg (Thaliparamba -> Cherupuzha): index increases (0 -> 3723)
+            start_i = max(0, prev_seg_idx - 15)
+            end_i = min(total_pts - 1, prev_seg_idx + 60)
+    else:
+        start_i = 0
+        end_i = total_pts - 1
+
+    best_lat, best_lng, best_idx, min_dist_m = _search_segment_range(
+        lat, lng, polyline, start_i, end_i
+    )
+
+    # TASK 5 — REALISTIC MOVEMENT SAFETY CHECK
+    # Check implied speed over dt_sec. If physically impossible, reject jump and retain prev_seg_idx
+    if prev_seg_idx is not None and dt_sec is not None and dt_sec > 0.0:
+        prev_pt = polyline[prev_seg_idx]
+        jump_dist_m = haversine_distance(prev_pt["latitude"], prev_pt["longitude"], best_lat, best_lng) * 1000.0
+        from .tracking_config import MAX_SPEED_KMH
+        max_allowed_dist_m = (MAX_SPEED_KMH / 3.6) * dt_sec
+        implied_speed = (jump_dist_m / dt_sec) * 3.6
+
+        if implied_speed > MAX_SPEED_KMH and jump_dist_m > max_allowed_dist_m:
+            logger.warning(
+                f"[MAP_MATCH_DEBUG] bus={bus_id} journey={journey_id} Implied speed check FAILED: "
+                f"jump {jump_dist_m:.1f}m in {dt_sec:.1f}s ({implied_speed:.1f} km/h > {MAX_SPEED_KMH} km/h). "
+                f"Rejecting jump and retaining prev_seg_idx {prev_seg_idx}."
+            )
+            retained_pt = polyline[prev_seg_idx]
+            return (
+                round(retained_pt["latitude"], 6),
+                round(retained_pt["longitude"], 6),
+                prev_seg_idx,
+                round(min_dist_m, 1),
+            )
+
+    prog_val = round((best_idx / float(total_pts)) * 100.0, 1)
+    logger.debug(
+        f"[MAP_MATCH_DEBUG] bus={bus_id} journey={journey_id} direction={'reverse' if direction_flag==1 else 'forward'} "
+        f"previousSegment={prev_seg_idx} selectedSegment={best_idx} progress={prog_val}% distanceToRoute={min_dist_m:.1f}m"
+    )
+
+    if min_dist_m <= 150.0:
+        return round(best_lat, 6), round(best_lng, 6), best_idx, round(min_dist_m, 1)
+
+    # PHASE 4 — NEVER USE RAW GPS AS A VISUAL OFF-ROAD FALLBACK
+    # Clamps visual marker to polyline segment instead of raw off-road GPS
+    fallback_idx = best_idx if prev_seg_idx is None else prev_seg_idx
+    snapped_fallback_pt = polyline[fallback_idx]
+    logger.warning(
+        f"[MAP_MATCH_DEBUG] Off-Road: Raw ({lat}, {lng}) dist={min_dist_m}m > 150m. Clamping to polyline seg {fallback_idx} instead of raw GPS."
+    )
+    return (
+        round(snapped_fallback_pt["latitude"], 6),
+        round(snapped_fallback_pt["longitude"], 6),
+        fallback_idx,
+        round(min_dist_m, 1),
+    )
+
+
+def _search_segment_range(
+    lat: float, lng: float, polyline: List[Dict[str, float]], start_i: int, end_i: int
+) -> Tuple[float, float, int, float]:
     min_dist_m = float("inf")
     best_lat, best_lng = lat, lng
-    best_seg_idx = 0
+    best_seg_idx = start_i
 
-    for i in range(len(polyline) - 1):
+    for i in range(start_i, end_i):
         p1 = polyline[i]
         p2 = polyline[i + 1]
 
@@ -107,10 +196,7 @@ def snap_point_to_polyline(
             best_lat, best_lng = proj_lat, proj_lng
             best_seg_idx = i
 
-    if min_dist_m <= 75.0:
-        return round(best_lat, 6), round(best_lng, 6), best_seg_idx, round(min_dist_m, 1)
-
-    return lat, lng, best_seg_idx, round(min_dist_m, 1)
+    return best_lat, best_lng, best_seg_idx, min_dist_m
 
 
 class SynchronizedJourneyEngine:
@@ -135,81 +221,10 @@ class SynchronizedJourneyEngine:
         total_segs: int,
     ) -> int:
         """
-        Detects when a bus arrives at the terminus stop and dwells.
-        Switches direction automatically (0 -> 1 or 1 -> 0).
+        Direction is IMMUTABLE for active journeys as per single source of truth (Journey.direction).
+        Terminus auto-switching is disabled for active journeys.
         """
-        polyline = load_road_polyline()
-        if not polyline:
-            return current_dir
-
-        # Determine active terminus coordinate
-        if current_dir == 0:
-            # Forward leg: Terminus is Cherupuzha (end of polyline)
-            term_pt = polyline[-1]
-            at_terminus_by_index = seg_idx >= (total_segs - 15)
-        else:
-            # Return leg: Terminus is Thaliparamba (start of polyline)
-            term_pt = polyline[0]
-            at_terminus_by_index = seg_idx <= 15
-
-        dist_to_term_m = (
-            haversine_distance(current_lat, current_lng, term_pt["latitude"], term_pt["longitude"])
-            * 1000.0
-        )
-
-        is_near_terminus = (
-            dist_to_term_m <= cls.TERMINUS_ARRIVAL_RADIUS_METERS or at_terminus_by_index
-        )
-
-        dwell_cache_key = f"trackway:terminus_dwell:bus_{bus_id}"
-        dwell_state = cache.get(dwell_cache_key)
-
-        now_ts = time.time()
-
-        if is_near_terminus:
-            if dwell_state is None:
-                cache.set(
-                    dwell_cache_key,
-                    {"start_time": now_ts, "direction": current_dir},
-                    timeout=300,
-                )
-            else:
-                start_time = dwell_state.get("start_time", now_ts)
-                dwell_sec = now_ts - start_time
-                if dwell_sec >= 2.0:
-                    new_dir = 1 if current_dir == 0 else 0
-                    logger.info(
-                        f"Bus #{bus_id} arrived at terminus. Auto-switching direction from {current_dir} to {new_dir}."
-                    )
-                    # Reset locked direction and clear dwell state
-                    cache.set(
-                        f"trackway:direction:bus_{bus_id}",
-                        {"direction": new_dir, "last_seg": seg_idx, "consecutive_flips": 0},
-                        timeout=ETA_CACHE_TIMEOUT_SEC,
-                    )
-                    cache.delete(dwell_cache_key)
-
-                    # Clear cached ETAs for previous route
-                    for seq in range(1, 40):
-                        cache.delete(f"trackway:eta:bus_{bus_id}:stop_{seq}")
-
-                    return new_dir
-        else:
-            if dwell_state is not None:
-                # If bus was dwelling at terminus and now moved away in reverse direction, switch direction immediately
-                start_time = dwell_state.get("start_time", now_ts)
-                cache.delete(dwell_cache_key)
-                if (now_ts - start_time) >= 1.0:
-                    new_dir = 1 if current_dir == 0 else 0
-                    cache.set(
-                        f"trackway:direction:bus_{bus_id}",
-                        {"direction": new_dir, "last_seg": seg_idx, "consecutive_flips": 0},
-                        timeout=ETA_CACHE_TIMEOUT_SEC,
-                    )
-                    for seq in range(1, 40):
-                        cache.delete(f"trackway:eta:bus_{bus_id}:stop_{seq}")
-                    return new_dir
-
+        logger.debug(f"[DIRECTION_GUARD] bus={bus_id} check_terminus_switch called, retaining fixed direction={current_dir}")
         return current_dir
 
     @classmethod
@@ -217,47 +232,10 @@ class SynchronizedJourneyEngine:
         cls, bus_id: int, raw_direction: int, closest_seg_idx: int, total_segs: int
     ) -> int:
         """
-        Direction locking with hysteresis.
+        Returns the locked direction from Journey.direction (raw_direction).
         """
-        cache_key = f"trackway:direction:bus_{bus_id}"
-        state = cache.get(cache_key)
-
-        if state is None:
-            locked_dir = raw_direction
-            cache.set(
-                cache_key,
-                {"direction": locked_dir, "last_seg": closest_seg_idx, "consecutive_flips": 0},
-                timeout=ETA_CACHE_TIMEOUT_SEC,
-            )
-            return locked_dir
-
-        prev_dir = state.get("direction", raw_direction)
-        last_seg = state.get("last_seg", closest_seg_idx)
-
-        if prev_dir == 0 and closest_seg_idx > last_seg + 2:
-            locked_dir = 0
-            flips = 0
-        elif prev_dir == 1 and closest_seg_idx < last_seg - 2:
-            locked_dir = 1
-            flips = 0
-        elif raw_direction != prev_dir:
-            flips = state.get("consecutive_flips", 0) + 1
-            if flips >= 4:
-                locked_dir = raw_direction
-                flips = 0
-            else:
-                locked_dir = prev_dir
-        else:
-            locked_dir = prev_dir
-            flips = 0
-
-        cache.set(
-            cache_key,
-            {"direction": locked_dir, "last_seg": closest_seg_idx, "consecutive_flips": flips},
-            timeout=ETA_CACHE_TIMEOUT_SEC,
-        )
-
-        return locked_dir
+        logger.debug(f"[DIRECTION_GUARD] bus={bus_id} locked direction={raw_direction}")
+        return raw_direction
 
     @classmethod
     def compute_synchronized_state(
@@ -283,8 +261,12 @@ class SynchronizedJourneyEngine:
         stop_seg_map = map_stops_to_polyline_segments(polyline)
 
         # 1. Snap location to road polyline
+        cache_key = f"trackway:direction:bus_{bus_id}"
+        prev_dir_state = cache.get(cache_key)
+        prev_seg_idx = prev_dir_state.get("last_seg") if prev_dir_state else None
+
         snapped_lat, snapped_lng, seg_idx, snap_error_m = snap_point_to_polyline(
-            current_lat, current_lng, polyline
+            current_lat, current_lng, polyline, prev_seg_idx=prev_seg_idx, direction_flag=raw_direction
         )
 
         # 2. Lock direction & check automatic terminus switch
@@ -347,17 +329,17 @@ class SynchronizedJourneyEngine:
                 if s_order < (closest_stop - 1):
                     is_departed = True
                 elif s_order == (closest_stop - 1):
-                    is_departed = dist_to_stop_m > 200.0 or seg_idx > s_seg
+                    is_departed = dist_to_stop_m > 150.0 or seg_idx > s_seg
                 elif s_order == closest_stop:
-                    is_departed = seg_idx > (s_seg + 2) and dist_to_stop_m > 200.0
+                    is_departed = seg_idx > (s_seg + 2) and dist_to_stop_m > 150.0
             else:
                 # Return leg (Cherupuzha -> Thaliparamba):
                 if s_order > (closest_stop + 1):
                     is_departed = True
                 elif s_order == (closest_stop + 1):
-                    is_departed = dist_to_stop_m > 200.0 or seg_idx < s_seg
+                    is_departed = dist_to_stop_m > 150.0 or seg_idx < s_seg
                 elif s_order == closest_stop:
-                    is_departed = seg_idx < (s_seg - 2) and dist_to_stop_m > 200.0
+                    is_departed = seg_idx < (s_seg - 2) and dist_to_stop_m > 150.0
 
             if is_departed:
                 status_str = "departed"
@@ -367,7 +349,7 @@ class SynchronizedJourneyEngine:
                 dist_km = 0.0
                 prediction_engine = "Journey Engine"
                 confidence = 1.0
-            elif dist_to_stop_m <= 150.0:
+            elif dist_to_stop_m <= 100.0 or (s_order == closest_stop and dist_to_stop_m <= 150.0):
                 status_str = "arriving"
                 eta_text_str = "At Stop"
                 eta_min = 0.0
@@ -407,8 +389,8 @@ class SynchronizedJourneyEngine:
             elif status_str == "arriving":
                 arrival_time_str = "Now"
             else:
-                arrival_dt = datetime.now() + timedelta(minutes=eta_min)
-                arrival_time_str = arrival_dt.strftime("%I:%M %p").lstrip("0")
+                arrival_dt = timezone.now() + timedelta(minutes=eta_min)
+                arrival_time_str = arrival_dt.isoformat()
 
             stop_dict = {
                 "stop_id": stop.id,
@@ -454,7 +436,7 @@ class SynchronizedJourneyEngine:
                 "raw_longitude": current_lng,
                 "speed": speed_kmh,
                 "bearing": bearing,
-                "timestamp": timestamp,
+                "timestamp": timestamp.isoformat() if (timestamp and hasattr(timestamp, 'isoformat')) else timestamp,
             },
             "next_stop": next_stop_info,
             "travelled_polyline": travelled_poly,

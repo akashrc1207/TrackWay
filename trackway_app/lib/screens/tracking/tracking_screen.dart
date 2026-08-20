@@ -9,8 +9,9 @@ import '../../utils/time_utils.dart';
 
 class TrackingScreen extends StatefulWidget {
   final int busId;
+  final bool? isInitialActive;
 
-  const TrackingScreen({super.key, required this.busId});
+  const TrackingScreen({super.key, required this.busId, this.isInitialActive});
 
   @override
   State<TrackingScreen> createState() => _TrackingScreenState();
@@ -23,7 +24,8 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
-    _engine = TrackingEngine(busId: widget.busId);
+    debugPrint("[TRACK_START_DEBUG] selectedBusId=${widget.busId} requestedBusId=${widget.busId} isInitialActive=${widget.isInitialActive}");
+    _engine = TrackingEngine(busId: widget.busId, initialActiveJourney: widget.isInitialActive == true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _engine.initialize(this, _mapController);
     });
@@ -66,48 +68,6 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
             return ValueListenableBuilder<bool>(
               valueListenable: _engine.activeJourneyNotifier,
               builder: (context, activeJourney, _) {
-                // If active journey is reported true, but no GPS position log exists yet
-                if (activeJourney && _engine.gpsLocationNotifier.value == null) {
-                  return Scaffold(
-                    backgroundColor: AppTheme.bgMint,
-                    appBar: AppBar(title: Text("Tracking Bus #${widget.busId}")),
-                    body: Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(24.0),
-                        child: Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Container(
-                              padding: const EdgeInsets.all(20),
-                              decoration: const BoxDecoration(
-                                color: AppTheme.warningBg,
-                                shape: BoxShape.circle,
-                              ),
-                              child: const Icon(Icons.location_searching_rounded, size: 54, color: AppTheme.warningAmber),
-                            ),
-                            const SizedBox(height: 20),
-                            Text(
-                              errorMsg ?? "Waiting for driver GPS location signal...",
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(fontSize: 15, color: AppTheme.textPrimary, fontWeight: FontWeight.w600),
-                            ),
-                            const SizedBox(height: 20),
-                            ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: AppTheme.primaryEmerald,
-                                foregroundColor: Colors.white,
-                              ),
-                              icon: const Icon(Icons.refresh_rounded),
-                              label: const Text("Retry Connection"),
-                              onPressed: () => _engine.loadInitialData(_mapController),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  );
-                }
-
                 return Scaffold(
                   backgroundColor: AppTheme.bgMint,
                   appBar: AppBar(
@@ -205,8 +165,8 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                     List<Marker> stopMarkers = [];
                                     for (int i = 0; i < stops.length; i++) {
                                       final stop = stops[i];
-                                      final stopLat = stop["latitude"] as double?;
-                                      final stopLng = stop["longitude"] as double?;
+                                      final stopLat = (stop["latitude"] as num?)?.toDouble();
+                                      final stopLng = (stop["longitude"] as num?)?.toDouble();
                                       final stopName = stop["stop_name"] as String? ?? "Stop";
                                       final etaText = stop["eta_text"] as String? ?? "";
                                       final status = stop["status"] as String? ?? "";
@@ -493,13 +453,20 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                   builder: (context, signalStatus, _) {
                                                     final isLive = signalStatus == "live";
                                                     final isStale = signalStatus == "stale";
+                                                    final isOffline = signalStatus == "offline";
+                                                    final isGpsWeak = signalStatus == "gps_weak";
+
                                                     final badgeColor = isLive
                                                         ? AppTheme.successGreen
-                                                        : (isStale ? Colors.amber.shade800 : Colors.red.shade700);
+                                                        : ((isStale || isGpsWeak) ? Colors.amber.shade800 : Colors.red.shade700);
 
                                                     final badgeText = isLive
                                                         ? "SMOOTH LIVE"
-                                                        : (isStale ? "SIGNAL WEAK" : "GPS LOST");
+                                                        : (isStale ? "SIGNAL WEAK" : (isOffline ? "NO SIGNAL" : (isGpsWeak ? "GPS WEAK" : "GPS LOST")));
+
+                                                    final subText = isLive
+                                                        ? confidenceText
+                                                        : (isOffline ? "Live updates paused" : (isStale ? "Signal weak" : confidenceText));
 
                                                     return Column(
                                                       crossAxisAlignment: CrossAxisAlignment.end,
@@ -529,7 +496,7 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                         ),
                                                         const SizedBox(height: 4),
                                                         Text(
-                                                          confidenceText,
+                                                          subText,
                                                           style: const TextStyle(fontSize: 10, color: AppTheme.textMuted, fontWeight: FontWeight.bold),
                                                         ),
                                                       ],

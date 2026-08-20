@@ -3,6 +3,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../config/app_theme.dart';
 import '../../services/gps_broadcast_service.dart';
+import '../../utils/time_utils.dart';
 import '../home/home_screen.dart';
 import '../login/login_screen.dart';
 import 'bus_selection_screen.dart';
@@ -19,6 +20,7 @@ class _DriverDashboardState extends State<DriverDashboard> {
   String busName = "";
   String busNumber = "";
   String routeName = "";
+  String startTime = "";
 
   @override
   void initState() {
@@ -35,7 +37,7 @@ class _DriverDashboardState extends State<DriverDashboard> {
 
   void _onServiceUpdate() {
     if (mounted) {
-      setState(() {});
+      _loadDriverInfo();
     }
   }
 
@@ -47,6 +49,7 @@ class _DriverDashboardState extends State<DriverDashboard> {
       busName = prefs.getString("bus_name") ?? "";
       busNumber = prefs.getString("bus_number") ?? "";
       routeName = prefs.getString("route_name") ?? "";
+      startTime = prefs.getString("journey_start_time") ?? "";
     });
     await GpsBroadcastService.instance.init();
     if (!mounted) return;
@@ -55,6 +58,7 @@ class _DriverDashboardState extends State<DriverDashboard> {
       busName = prefs.getString("bus_name") ?? "";
       busNumber = prefs.getString("bus_number") ?? "";
       routeName = prefs.getString("route_name") ?? "";
+      startTime = prefs.getString("journey_start_time") ?? "";
     });
   }
 
@@ -255,6 +259,14 @@ class _DriverDashboardState extends State<DriverDashboard> {
                     backgroundColor: Colors.redAccent,
                   ),
                 );
+              } else {
+                final startTimeStr = TimeUtils.formatLocalClockTime(result["data"]?["start_time"] ?? DateTime.now());
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text("Trip Started at $startTimeStr"),
+                    backgroundColor: AppTheme.primaryEmerald,
+                  ),
+                );
               }
             },
             child: const Text("Confirm & Start"),
@@ -372,6 +384,13 @@ class _DriverDashboardState extends State<DriverDashboard> {
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(color: Color(0xFFA7F3D0), fontSize: 11),
+                            ),
+                          ],
+                          if (tripStarted && startTime.isNotEmpty) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              "Trip Started: ${TimeUtils.formatLocalClockTime(startTime)}",
+                              style: const TextStyle(color: Color(0xFFA7F3D0), fontSize: 11, fontWeight: FontWeight.bold),
                             ),
                           ],
                         ],

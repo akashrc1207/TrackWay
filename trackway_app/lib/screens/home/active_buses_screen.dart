@@ -75,7 +75,10 @@ class _ActiveBusesScreenState extends State<ActiveBusesScreen> {
                         onTap: () {
                           Navigator.of(context).push(
                             MaterialPageRoute(
-                              builder: (_) => TrackingScreen(busId: bus.id),
+                              builder: (_) => TrackingScreen(
+                                busId: bus.id,
+                                isInitialActive: bus.activeJourney,
+                              ),
                             ),
                           );
                         },

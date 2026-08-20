@@ -4,6 +4,8 @@ class Bus {
   final String busNumber;
   final int capacity;
   final String status;
+  final bool activeJourney;
+  final int? activeJourneyId;
   final int routeId;
   final String routeName;
 
@@ -13,6 +15,8 @@ class Bus {
     required this.busNumber,
     required this.capacity,
     required this.status,
+    this.activeJourney = false,
+    this.activeJourneyId,
     required this.routeId,
     required this.routeName,
   });
@@ -26,12 +30,21 @@ class Bus {
       rId = json["route"];
     }
 
+    final dynamic rawActive = json["active_journey"];
+    final bool activeJourney = rawActive is bool
+        ? rawActive
+        : (rawActive is String
+            ? (rawActive.toLowerCase() == "true")
+            : (rawActive is num ? rawActive == 1 : (json["status"] == "Active")));
+
     return Bus(
       id: json["id"],
       busName: json["bus_name"] ?? "",
       busNumber: json["bus_number"] ?? "",
       capacity: json["capacity"] ?? 50,
       status: json["status"] ?? "Active",
+      activeJourney: activeJourney,
+      activeJourneyId: (json["active_journey_id"] as num?)?.toInt(),
       routeId: rId,
       routeName: routeStr,
     );

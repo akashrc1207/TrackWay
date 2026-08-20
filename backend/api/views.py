@@ -62,6 +62,7 @@ def gps_list(request):
 def latest_gps(request, bus_id):
     active_journey = Journey.objects.filter(bus_id=bus_id, is_active=True).order_by("-id").first()
     if not active_journey:
+        logger.info(f"[ACTIVE_STATE_DEBUG] Backend: bus_id={bus_id} journey_id=None journey.is_active=False active_journey=False")
         return Response(
             {
                 "bus_id": bus_id,
@@ -73,6 +74,7 @@ def latest_gps(request, bus_id):
             status=status.HTTP_200_OK
         )
 
+    logger.info(f"[ACTIVE_STATE_DEBUG] Backend: bus_id={bus_id} journey_id={active_journey.id} journey.is_active=True active_journey=True")
     recent_logs = list(GPSLog.objects.filter(bus_id=bus_id, journey=active_journey).order_by("-id")[:2])
     if not recent_logs:
         return Response(
@@ -101,13 +103,54 @@ def latest_gps(request, bus_id):
     data = dict(serializer.data)
     data["active_journey"] = True
     data["journey_id"] = active_journey.id
+    data["direction"] = active_journey.direction
     data["bearing"] = bearing
     data["signal_status"] = signal_status
     data["status"] = signal_status
+    data["heading"] = gps.heading if gps.heading is not None else bearing
+
+    # Isolated Map Matching per bus_id + journey_id
+    from django.core.cache import cache
+    cache_key = f"trackway:map_match:bus_{bus_id}:journey_{active_journey.id}"
+    mm_state = cache.get(cache_key)
+    prev_seg_idx = mm_state.get("last_seg") if mm_state else None
+    last_ts_str = mm_state.get("last_ts") if mm_state else None
+
+    dt_sec = None
+    if last_ts_str and gps.timestamp:
+        try:
+            prev_dt = datetime.fromisoformat(last_ts_str)
+            dt_sec = max(0.1, (gps.timestamp - prev_dt).total_seconds())
+        except Exception:
+            dt_sec = None
+
+    # Single source of truth for direction: active_journey.direction
+    direction_flag = 0 if active_journey.direction == "FORWARD" else 1
+    logger.debug(f"[DIRECTION_GUARD] bus={bus_id} journey={active_journey.id} direction={active_journey.direction} flag={direction_flag}")
 
     # Include snapped road coordinates for visual map alignment
     polyline = load_road_polyline()
-    snapped_lat, snapped_lng, _, _ = snap_point_to_polyline(gps.latitude, gps.longitude, polyline)
+    snapped_lat, snapped_lng, seg_idx, dist_m = snap_point_to_polyline(
+        gps.latitude,
+        gps.longitude,
+        polyline,
+        prev_seg_idx=prev_seg_idx,
+        direction_flag=direction_flag,
+        bus_id=bus_id,
+        journey_id=active_journey.id,
+        dt_sec=dt_sec,
+    )
+    cache.set(
+        cache_key,
+        {
+            "last_seg": seg_idx,
+            "snapped_lat": snapped_lat,
+            "snapped_lng": snapped_lng,
+            "last_ts": gps.timestamp.isoformat() if (gps.timestamp and hasattr(gps.timestamp, 'isoformat')) else str(gps.timestamp),
+        },
+        timeout=300,
+    )
+
     data["snapped_latitude"] = snapped_lat
     data["snapped_longitude"] = snapped_lng
     return Response(data)
@@ -133,6 +176,9 @@ def gps_update(request):
     lng = request.data.get("longitude")
     speed = request.data.get("speed", 0.0)
     accuracy = request.data.get("accuracy", 10.0)
+    heading = request.data.get("heading")
+    dev_id = request.data.get("device_record_id")
+    captured_at_str = request.data.get("captured_at") or request.data.get("timestamp")
 
     if lat is None or lng is None:
         return Response({"error": "Latitude and longitude are required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -141,6 +187,14 @@ def gps_update(request):
     lng = float(lng)
     speed = float(speed)
     accuracy = float(accuracy)
+    heading_val = float(heading) if heading is not None else None
+
+    active_journey = Journey.objects.filter(driver=driver, is_active=True).first()
+
+    # Idempotency Duplicate Protection
+    if dev_id and GPSLog.objects.filter(journey=active_journey, device_record_id=dev_id).exists():
+        logger.info(f"[DUPLICATE_GUARD] Duplicate GPS update for Bus #{driver.assigned_bus.id}, device_record_id={dev_id}")
+        return Response({"status": "duplicate", "device_record_id": dev_id, "message": "Record already received"}, status=status.HTTP_200_OK)
 
     TelemetryTracker.record_gps_received()
 
@@ -151,7 +205,6 @@ def gps_update(request):
         return Response({"error": f"GPS accuracy too low ({accuracy}m)"}, status=status.HTTP_400_BAD_REQUEST)
 
     # 2. Distance Jump & Speed Check against previous log
-    active_journey = Journey.objects.filter(driver=driver, is_active=True).first()
     prev_log = GPSLog.objects.filter(bus=driver.assigned_bus).order_by("-id").first()
 
     if prev_log:
@@ -173,17 +226,107 @@ def gps_update(request):
                 TelemetryTracker.record_gps_rejected("jump_impossible")
                 return Response({"error": f"Distance jump physically impossible ({dist_meters:.1f}m in {dt_sec:.1f}s)"}, status=status.HTTP_400_BAD_REQUEST)
 
+    captured_dt = timezone.now()
+    if captured_at_str:
+        try:
+            from datetime import datetime
+            captured_dt = datetime.fromisoformat(str(captured_at_str).replace('Z', '+00:00'))
+            if not timezone.is_aware(captured_dt):
+                captured_dt = timezone.make_aware(captured_dt)
+        except Exception:
+            captured_dt = timezone.now()
+
     gps = GPSLog.objects.create(
         bus=driver.assigned_bus,
         journey=active_journey,
         latitude=lat,
         longitude=lng,
         speed=speed,
+        heading=heading_val,
+        accuracy=accuracy,
+        device_record_id=dev_id,
+        captured_at=captured_dt,
+        timestamp=captured_dt,
     )
 
-    logger.info(f"Accepted GPS update for Bus #{driver.assigned_bus.id}: ({lat}, {lng}), speed={speed}km/h")
+    logger.info(f"[GPS_SYNC] Accepted GPS update for Bus #{driver.assigned_bus.id}: ({lat}, {lng}), speed={speed}km/h, captured_at={captured_dt}")
     serializer = GPSLogSerializer(gps)
-    return Response(serializer.data, status=status.HTTP_201_CREATED)    
+    return Response(serializer.data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+def gps_upload_batch(request):
+    try:
+        driver = Driver.objects.get(user=request.user)
+    except Driver.DoesNotExist:
+        return Response({"error": "Driver profile not found"}, status=status.HTTP_404_NOT_FOUND)
+
+    if driver.assigned_bus is None:
+        return Response({"error": "No bus assigned to driver"}, status=status.HTTP_400_BAD_REQUEST)
+
+    active_journey = Journey.objects.filter(driver=driver, is_active=True).first()
+
+    records = request.data.get("records", [])
+    if not isinstance(records, list):
+        return Response({"error": "records must be a list"}, status=status.HTTP_400_BAD_REQUEST)
+
+    accepted_ids = []
+    duplicate_ids = []
+    created_logs = []
+
+    for rec in records:
+        dev_id = rec.get("device_record_id")
+        lat = rec.get("latitude")
+        lng = rec.get("longitude")
+        speed = rec.get("speed", 0.0)
+        heading = rec.get("heading")
+        accuracy = rec.get("accuracy", 10.0)
+        captured_at_str = rec.get("captured_at") or rec.get("timestamp")
+
+        if lat is None or lng is None:
+            continue
+
+        if dev_id and GPSLog.objects.filter(journey=active_journey, device_record_id=dev_id).exists():
+            logger.info(f"[DUPLICATE_GUARD] Batch record {dev_id} already exists. Skipping.")
+            duplicate_ids.append(dev_id)
+            continue
+
+        captured_dt = timezone.now()
+        if captured_at_str:
+            try:
+                from datetime import datetime
+                captured_dt = datetime.fromisoformat(str(captured_at_str).replace('Z', '+00:00'))
+                if not timezone.is_aware(captured_dt):
+                    captured_dt = timezone.make_aware(captured_dt)
+            except Exception:
+                captured_dt = timezone.now()
+
+        gps = GPSLog(
+            bus=driver.assigned_bus,
+            journey=active_journey,
+            latitude=float(lat),
+            longitude=float(lng),
+            speed=float(speed),
+            heading=float(heading) if heading is not None else None,
+            accuracy=float(accuracy) if accuracy is not None else None,
+            device_record_id=dev_id,
+            captured_at=captured_dt,
+            timestamp=captured_dt,
+        )
+        created_logs.append(gps)
+        if dev_id:
+            accepted_ids.append(dev_id)
+
+    if created_logs:
+        GPSLog.objects.bulk_create(created_logs)
+
+    logger.info(f"[GPS_SYNC] Batch processed for Bus #{driver.assigned_bus.id}: accepted={len(accepted_ids)}, duplicates={len(duplicate_ids)}")
+    return Response({
+        "accepted_count": len(accepted_ids),
+        "accepted_ids": accepted_ids,
+        "duplicate_ids": duplicate_ids,
+    }, status=status.HTTP_201_CREATED)    
 
 @api_view(["GET"])
 def route_details(request, route_id):
@@ -267,13 +410,8 @@ def start_journey(request):
             status=status.HTTP_404_NOT_FOUND
         )
 
-    # Reject if driver or bus already has an active journey running
-    active_journey_exists = Journey.objects.filter(Q(bus=bus) | Q(driver=driver), is_active=True).first()
-    if active_journey_exists:
-        return Response(
-            {"error": "An active journey is already running. Please end the current journey first."},
-            status=status.HTTP_400_BAD_REQUEST
-        )
+    # Automatically deactivate any lingering active journey for this driver or bus
+    Journey.objects.filter(Q(bus=bus) | Q(driver=driver), is_active=True).update(is_active=False, end_time=timezone.now())
 
     # Extract coordinates from request body with fallback to recent GPS log (<= 30s)
     lat = request.data.get("latitude")
@@ -322,7 +460,7 @@ def start_journey(request):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-    direction = "forward" if dist_start_m <= MAX_TERMINAL_RADIUS_METERS else "reverse"
+    direction = "FORWARD" if dist_start_m <= MAX_TERMINAL_RADIUS_METERS else "REVERSE"
 
     # Clear stale cached direction/segment state for new journey
     from django.core.cache import cache
@@ -340,13 +478,15 @@ def start_journey(request):
     journey = Journey.objects.create(
         bus=bus,
         driver=driver,
-        is_active=True
+        is_active=True,
+        direction=direction,
     )
+    logger.info(f"[DIRECTION_GUARD] Created Journey #{journey.id} for Bus #{bus.id} with immutable direction={direction}")
 
     serializer = JourneySerializer(journey)
     data = dict(serializer.data)
     data["direction"] = direction
-    data["start_terminal"] = first_stop.stop_name if direction == "forward" else last_stop.stop_name
+    data["start_terminal"] = first_stop.stop_name if direction == "FORWARD" else last_stop.stop_name
     return Response(data, status=status.HTTP_201_CREATED)
 
 
@@ -484,6 +624,7 @@ def get_bus_eta(request, bus_id):
     bus = get_object_or_404(Bus, id=bus_id)
     active_journey = Journey.objects.filter(bus=bus, is_active=True).order_by("-id").first()
     if not active_journey:
+        logger.info(f"[ACTIVE_STATE_DEBUG] Backend get_bus_eta: bus_id={bus.id} journey_id=None journey.is_active=False active_journey=False")
         return Response(
             {
                 "bus_id": bus.id,
@@ -504,10 +645,31 @@ def get_bus_eta(request, bus_id):
             status=status.HTTP_200_OK
         )
 
+    logger.info(f"[ACTIVE_STATE_DEBUG] Backend get_bus_eta: bus_id={bus.id} journey_id={active_journey.id} journey.is_active=True active_journey=True")
     latest_log = GPSLog.objects.filter(bus=bus, journey=active_journey).order_by("-id").first()
     recent_logs = list(GPSLog.objects.filter(bus=bus, journey=active_journey).order_by("-id")[:6])
 
     if not latest_log:
+        dir_flag = 0 if active_journey.direction == "FORWARD" else 1
+        dir_name = "Thaliparamba to Cherupuzha" if active_journey.direction == "FORWARD" else "Cherupuzha to Thaliparamba"
+        
+        stops = list(BusStop.objects.filter(route=bus.route).order_by("stop_order" if active_journey.direction == "FORWARD" else "-stop_order"))
+        polyline = load_road_polyline()
+        stops_data = [
+            {
+                "stop_id": s.id,
+                "stop_name": s.stop_name,
+                "stop_order": s.stop_order,
+                "latitude": s.latitude,
+                "longitude": s.longitude,
+                "eta_minutes": idx * 3,
+                "eta_text": "At Terminal" if idx == 0 else f"{idx * 3} min",
+                "status": "arriving" if idx == 0 else "scheduled",
+                "arrival_time": "",
+            }
+            for idx, s in enumerate(stops)
+        ]
+        
         return Response(
             {
                 "bus_id": bus.id,
@@ -517,19 +679,22 @@ def get_bus_eta(request, bus_id):
                 "route_name": bus.route.route_name if bus.route else "",
                 "active_journey": True,
                 "journey_id": active_journey.id,
+                "direction": active_journey.direction,
+                "direction_flag": dir_flag,
+                "direction_name": dir_name,
                 "status": "stale",
                 "signal_status": "stale",
                 "message": "Waiting for live GPS location signal",
-                "stops_eta": [],
+                "stops_eta": stops_data,
                 "travelled_polyline": [],
-                "remaining_polyline": [],
-                "next_stop": None,
+                "remaining_polyline": polyline,
+                "next_stop": stops_data[0] if stops_data else None,
             },
             status=status.HTTP_200_OK
         )
 
-    gps_points = [(log.latitude, log.longitude) for log in reversed(recent_logs)]
-    raw_direction = infer_direction(gps_points)
+    direction_flag = 0 if active_journey.direction == "FORWARD" else 1
+    logger.debug(f"[DIRECTION_GUARD] bus={bus.id} journey={active_journey.id} locked direction={active_journey.direction} (flag={direction_flag})")
     stops = BusStop.objects.filter(route=bus.route)
 
     state = SynchronizedJourneyEngine.compute_synchronized_state(
@@ -542,12 +707,13 @@ def get_bus_eta(request, bus_id):
         current_lng=latest_log.longitude,
         speed_kmh=latest_log.speed,
         timestamp=latest_log.timestamp,
-        raw_direction=raw_direction,
+        raw_direction=direction_flag,
         stops=stops,
         recent_logs=recent_logs,
     )
     state["active_journey"] = True
     state["journey_id"] = active_journey.id
+    state["direction"] = active_journey.direction
     state["status"] = state.get("signal_status", "live")
 
     return Response(state)

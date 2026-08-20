@@ -274,7 +274,10 @@ class _RouteDetailsScreenState extends State<RouteDetailsScreen> {
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => TrackingScreen(busId: widget.busId),
+                      builder: (_) => TrackingScreen(
+                        busId: widget.busId,
+                        isInitialActive: true,
+                      ),
                     ),
                   );
                 },

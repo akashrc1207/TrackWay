@@ -79,6 +79,13 @@ class ApiService {
         debugPrint("[TRACK_RUNTIME] getLatestGps Bus #$busId RAW: active_journey=${response.data['active_journey']}, journey_id=${response.data['journey_id']}, status=${response.data['status']}");
         return GpsLocation.fromJson(response.data);
       }
+      return GpsLocation.inactive();
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) {
+        debugPrint("[TRACK_RUNTIME] getLatestGps Bus #$busId => HTTP 404 (No active journey for this bus).");
+        return GpsLocation.inactive();
+      }
+      debugPrint("[TRACK_RUNTIME] getLatestGps Bus #$busId Error: $e");
       return null;
     } catch (e) {
       debugPrint("[TRACK_RUNTIME] getLatestGps Bus #$busId Error: $e");
@@ -92,25 +99,34 @@ class ApiService {
       final data = response.data as Map<String, dynamic>;
       debugPrint("[TRACK_RUNTIME] fetchBusEta Bus #$busId RAW: active_journey=${data['active_journey']}, journey_id=${data['journey_id']}, status=${data['status']}, stops=${(data['stops_eta'] as List?)?.length ?? 0}, polyline=${(data['travelled_polyline'] as List?)?.length ?? 0}");
       return data;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 404) {
+        debugPrint("[TRACK_RUNTIME] fetchBusEta Bus #$busId => HTTP 404 (No active journey for this bus).");
+        return {"active_journey": false};
+      }
+      debugPrint("[TRACK_RUNTIME] fetchBusEta Bus #$busId Error: $e");
+      return null;
     } catch (e) {
       debugPrint("[TRACK_RUNTIME] fetchBusEta Bus #$busId Error: $e");
       return null;
     }
   }
 
-  Future<void> uploadGps({
+  Future<bool> uploadGps({
     required double latitude,
     required double longitude,
     required double speed,
     double? accuracy,
     double? heading,
+    String? deviceRecordId,
+    DateTime? capturedAt,
   }) async {
     final prefs = await SharedPreferences.getInstance();
     String? token = prefs.getString("token");
 
     if (token == null || token.isEmpty) {
       debugPrint("GPS Upload Error: Authentication token missing. Skipping upload.");
-      return;
+      return false;
     }
 
     try {
@@ -121,6 +137,8 @@ class ApiService {
       };
       if (accuracy != null) data["accuracy"] = accuracy;
       if (heading != null) data["heading"] = heading;
+      if (deviceRecordId != null) data["device_record_id"] = deviceRecordId;
+      if (capturedAt != null) data["captured_at"] = capturedAt.toUtc().toIso8601String();
 
       final response = await _dio.post(
         "/api/gps/update/",
@@ -129,8 +147,73 @@ class ApiService {
       );
 
       debugPrint("GPS Upload Success: ${response.statusCode}");
+      return response.statusCode == 200 || response.statusCode == 201;
     } on DioException catch (e) {
       debugPrint("GPS Upload Error: ${e.response?.statusCode} - ${e.response?.data}");
+      return false;
+    } catch (e) {
+      debugPrint("GPS Upload Exception: $e");
+      return false;
+    }
+  }
+
+  Future<Map<String, dynamic>?> uploadGpsBatch(List<Map<String, dynamic>> records) async {
+    final prefs = await SharedPreferences.getInstance();
+    String? token = prefs.getString("token");
+
+    if (token == null || token.isEmpty) {
+      debugPrint("Batch GPS Upload Error: Authentication token missing.");
+      return null;
+    }
+
+    try {
+      final response = await _dio.post(
+        "/api/gps/upload_batch/",
+        data: {"records": records},
+        options: Options(
+          headers: {"Authorization": "Token $token"},
+          sendTimeout: const Duration(seconds: 15),
+          receiveTimeout: const Duration(seconds: 15),
+        ),
+      );
+
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final data = Map<String, dynamic>.from(response.data as Map);
+        data["success"] = true;
+        return data;
+      }
+      return {"success": false};
+    } on DioException catch (e) {
+      debugPrint("Batch GPS Upload Error: ${e.response?.statusCode} - ${e.response?.data}");
+      if (e.response?.statusCode == 404 && records.isNotEmpty) {
+        debugPrint("[GPS_FALLBACK] /api/gps/upload_batch/ returned 404. Falling back to single /api/gps/update/ upload.");
+        final latest = records.last;
+        final lat = (latest["latitude"] as num?)?.toDouble();
+        final lng = (latest["longitude"] as num?)?.toDouble();
+        final speed = (latest["speed"] as num?)?.toDouble() ?? 0.0;
+        if (lat != null && lng != null) {
+          final ok = await uploadGps(
+            latitude: lat,
+            longitude: lng,
+            speed: speed,
+            accuracy: (latest["accuracy"] as num?)?.toDouble(),
+            heading: (latest["heading"] as num?)?.toDouble(),
+            deviceRecordId: latest["device_record_id"]?.toString(),
+          );
+          if (ok) {
+            final ackIds = records.map((r) => r["device_record_id"]?.toString()).whereType<String>().toList();
+            return {
+              "success": true,
+              "accepted_ids": ackIds,
+              "accepted_count": records.length,
+            };
+          }
+        }
+      }
+      return {"success": false, "error": e.toString()};
+    } catch (e) {
+      debugPrint("Batch GPS Upload Exception: $e");
+      return {"success": false, "error": e.toString()};
     }
   }
 

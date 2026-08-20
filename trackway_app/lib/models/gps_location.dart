@@ -12,11 +12,14 @@ class GpsLocation {
   final int? journeyId;
   final String status;
 
+  final double? heading;
+
   GpsLocation({
     required this.latitude,
     required this.longitude,
     required this.speed,
     this.bearing = 0.0,
+    this.heading,
     required this.timestamp,
     this.snappedLatitude,
     this.snappedLongitude,
@@ -25,35 +28,35 @@ class GpsLocation {
     this.status = "live",
   });
 
+  factory GpsLocation.inactive() {
+    return GpsLocation(
+      latitude: 0.0,
+      longitude: 0.0,
+      speed: 0.0,
+      timestamp: "",
+      activeJourney: false,
+      status: "inactive",
+    );
+  }
+
   factory GpsLocation.fromJson(Map<String, dynamic> json) {
-    // If the backend explicitly sends active_journey, use it directly (new backend format).
-    // If absent (old cloud backend), infer from GPS timestamp freshness:
-    //   - GPS < 10 minutes old  → bus is actively broadcasting → treat as ACTIVE
-    //   - GPS ≥ 10 minutes old  → driver stopped broadcasting → treat as INACTIVE
-    // The driver GPS broadcast service uploads every 2-3 seconds while running.
-    // A 10-minute-stale GPS means the bus definitely stopped its journey.
-    final bool? explicitActiveJourney = json["active_journey"] as bool?;
-    final bool activeJourney;
-    if (explicitActiveJourney != null) {
-      activeJourney = explicitActiveJourney;
+    final dynamic rawActive = json["active_journey"] ?? json["is_active"];
+    final int? jId = (json["journey_id"] as num?)?.toInt() ?? (json["journey"] as num?)?.toInt();
+    final String statusStr = (json["status"] as String?) ?? "";
+    bool parsedActiveJourney = false;
+    if (rawActive is bool) {
+      parsedActiveJourney = rawActive;
+    } else if (rawActive is String) {
+      parsedActiveJourney = rawActive.toLowerCase() == "true" || rawActive == "1";
+    } else if (rawActive is num) {
+      parsedActiveJourney = rawActive == 1;
     } else {
-      final ts = (json["timestamp"] as String?) ?? "";
-      bool inferred = false; // mutable local to avoid final-in-try-catch error
-      if (ts.isNotEmpty) {
-        try {
-          final dt = DateTime.parse(ts).toUtc();
-          final elapsedSec = DateTime.now().toUtc().difference(dt).inSeconds;
-          // If GPS is within the "lost" threshold (default 45s), the driver's broadcast
-          // service is still (or was just recently) running — treat as ACTIVE.
-          // When the driver stops a journey, stopBroadcast() cancels the GPS upload timer
-          // immediately. After signalLostThresholdSec seconds with no new upload, this
-          // correctly transitions the passenger screen to INACTIVE.
-          inferred = elapsedSec <= AppConfig.signalLostThresholdSec;
-        } catch (_) {
-          inferred = false;
-        }
+      final String sigStatusStr = (json["signal_status"] as String?) ?? "";
+      if (statusStr.toLowerCase() == "inactive" || sigStatusStr.toLowerCase() == "lost" || sigStatusStr.toLowerCase() == "inactive") {
+        parsedActiveJourney = false;
+      } else {
+        parsedActiveJourney = statusStr.toLowerCase() == "live" || statusStr.toLowerCase() == "active" || sigStatusStr.toLowerCase() == "live";
       }
-      activeJourney = inferred;
     }
 
     return GpsLocation(
@@ -61,11 +64,12 @@ class GpsLocation {
       longitude: (json["longitude"] as num? ?? 0.0).toDouble(),
       speed: (json["speed"] as num? ?? 0.0).toDouble(),
       bearing: (json["bearing"] as num? ?? 0.0).toDouble(),
+      heading: (json["heading"] as num?)?.toDouble(),
       timestamp: (json["timestamp"] as String?) ?? "",
       snappedLatitude: (json["snapped_latitude"] as num?)?.toDouble(),
       snappedLongitude: (json["snapped_longitude"] as num?)?.toDouble(),
-      activeJourney: activeJourney,
-      journeyId: (json["journey_id"] as num?)?.toInt(),
+      activeJourney: parsedActiveJourney,
+      journeyId: jId,
       status: (json["status"] as String?) ?? "live",
     );
   }
