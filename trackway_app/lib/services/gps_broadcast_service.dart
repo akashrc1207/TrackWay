@@ -22,6 +22,7 @@ class GpsBroadcastService extends ChangeNotifier {
   Position? _currentPosition;
   Position? _lastValidPosition;
   Timer? _timer;
+  bool _isSendingGps = false;
 
   bool get isBroadcasting => _isBroadcasting;
   int? get activeJourneyId => _activeJourneyId;
@@ -102,6 +103,11 @@ class GpsBroadcastService extends ChangeNotifier {
 
   Future<void> sendGps() async {
     if (!_isBroadcasting) return;
+    if (_isSendingGps) {
+      debugPrint("[GPS_DEBUG] Previous sendGps() call still in progress; skipping this tick to avoid overlapping GPS/network calls stacking up.");
+      return;
+    }
+    _isSendingGps = true;
 
     try {
       final permissionResult = await ensureLocationPermission();
@@ -200,6 +206,8 @@ class GpsBroadcastService extends ChangeNotifier {
       notifyListeners();
     } catch (e) {
       debugPrint("sendGps Error in service: $e");
+    } finally {
+      _isSendingGps = false;
     }
   }
 
