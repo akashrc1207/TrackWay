@@ -18,7 +18,7 @@ from .serializers import (
 from .services.eta_service import infer_direction, haversine_distance
 from .services.eta_engine import ETAEngine
 from .services.bearing_calculator import calculate_bearing
-from datetime import timedelta
+from datetime import datetime, timedelta
 from .services.journey_state_engine import load_road_polyline, snap_point_to_polyline
 from .services.tracking_config import (
     MAX_GPS_ACCURACY_METERS, MAX_SPEED_KMH, MAX_JUMP_METERS_3SEC,
