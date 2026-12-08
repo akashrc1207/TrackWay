@@ -21,12 +21,23 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get(
-    "DJANGO_SECRET_KEY",
-    # Fallback keeps existing login tokens/sessions valid. Set DJANGO_SECRET_KEY
-    # on the server (see deploy/DEPLOY.md) for a proper secret.
-    'django-insecure-npuag9zfc8-%3)^(4va81r+8kq2$gp7npeeobp!3t()ro@ewez',
-)
+# Taken from the DJANGO_SECRET_KEY environment variable. If it is not set (for
+# example on a development laptop), a random key is created once and kept in
+# backend/.secret_key, which is never committed to git.
+def _load_secret_key():
+    key = os.environ.get("DJANGO_SECRET_KEY", "").strip()
+    if key:
+        return key
+    key_file = BASE_DIR / ".secret_key"
+    if key_file.exists():
+        return key_file.read_text(encoding="utf-8").strip()
+    from django.core.management.utils import get_random_secret_key
+    key = get_random_secret_key()
+    key_file.write_text(key, encoding="utf-8")
+    return key
+
+
+SECRET_KEY = _load_secret_key()
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get("DJANGO_DEBUG", "False").lower() in ("1", "true", "yes")

@@ -46,3 +46,22 @@ demo/
 run_local_server.bat
 setup_local_server.bat
 reconnect_devices.bat
+
+# Secret key created on first run (never commit)
+backend/.secret_key
+
+# Old copies, archives and debugging leftovers (kept locally, not in the repo)
+*.zip
+*.bak
+trackway_app/android_old/
+trackway_app/error.txt
+backend/debug_driver_start_flow.py
+backend/diagnose_drivers.py
+backend/test_all_buses.py
+backend/run_full_physical_matrix.py
+backend/run_tracking_simulation.py
+backend/PAPER_NOTES.md
+RELEASE_NOTES_v1.0.md
+cleanup_github.bat
+remove_private_files_from_github.bat
+trackway_app/lib/screens/splash/splash_screen.dart

@@ -149,3 +149,9 @@ python manage.py eta_model rollback              # go back to the previous versi
 ```
 
 Details: `backend/ML_RETRAINING.md`.
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
