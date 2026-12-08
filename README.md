@@ -1,140 +1,151 @@
-# TrackWay 🚌⚡
-> **AI-Powered Real-Time Bus & ETA Tracking System**
+# TrackWay
 
-![TrackWay Banner](https://img.shields.io/badge/TrackWay-Vibrant%20Commuter-059669?style=for-the-badge&logo=flutter)
-![Flutter](https://img.shields.io/badge/Flutter-3.x-02569B?style=for-the-badge&logo=flutter)
-![Django](https://img.shields.io/badge/Django_REST-4.x-092E20?style=for-the-badge&logo=django)
-![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python)
-![Machine Learning](https://img.shields.io/badge/ML-ETA_Predictor-FF6F00?style=for-the-badge&logo=scikitlearn)
+**AI-Powered Smart Bus Tracking and Intelligent ETA Prediction System**
 
-**TrackWay** is an intelligent, real-time public transit tracking system built with a **Flutter** mobile application and a **Django REST Framework** backend. It features live driver GPS telemetry, machine learning-driven ETA calculation, and a **Vibrant Modern Commuter** user interface.
+Final-year project (Phase II), Department of CSE (AI & ML), A J Institute of Engineering and Technology, Mangalore. AY 2026-27, Team 14.
 
----
+| | |
+|---|---|
+| Students | Akash R Chandran (4JK23CI009), Famil V (4JK23CI022), Joseph George (4JK23CI027) |
+| Guide | Mr. Sharad Shandhi Ravi, Assistant Professor |
+| GitHub | https://github.com/akashrc1207/TrackWay |
 
-## ✨ Features
-
-- 📍 **Real-Time GPS Telemetry**: Drivers stream live location & speed updates every 4 seconds directly from the **Driver Control Hub**.
-- 🤖 **AI Machine Learning ETA Predictor**: Intelligent ETA algorithm combining Haversine spatial calculation with trained ML models (`joblib` / `scikit-learn` / `onnx`).
-- 🎨 **Vibrant Modern Commuter UI**: Designed with a fresh Mint & Emerald theme (`#059669`), rounded floating route cards, speed gauges, and glassmorphic map sheets.
-- 🚏 **Station Sequence & Stop Navigation**: View upcoming stops, route distances, passenger capacities, and estimated arrival counters.
-- 🔐 **Dual Mode Portals**: Seamless separation between Passenger Commuter Mode and Driver Duty Login.
+TrackWay shows passengers where a private bus is right now and when it will reach each stop. The driver's phone sends GPS to a Django server. An LSTM model trained on our own recorded trips predicts the arrival time at the next stops, and the passenger app shows the bus moving on the map with a stop list and ETA ranges. The pilot route is Thaliparamba to Cherupuzha (Kannur district, about 45 km, 36 stops).
 
 ---
 
-## 🛠️ Technology Stack
+## Features
+
+**Passenger app**
+- Live buses list, search by stop or route, nearby stops, saved routes
+- Live map: bus marker on the real road, travelled part in green, remaining in grey
+- Stop list that moves Next → At Stop → Departed in order
+- ETA for every upcoming stop, shown as a range (for example "5–8 min") with a confidence label
+- Signal status (LIVE / WEAK / LOST), speed, offline cache of the last known data
+
+**Driver app**
+- Driver sign-up (with a sign-up code) and login, "keep me logged in"
+- Pick a bus, start and end a trip (a trip can only start within 150 m of a terminal)
+- GPS broadcast every few seconds, with an offline queue that uploads points sent while there was no network
+
+**Backend and AI**
+- Django REST API with token login (JWT), journeys, GPS logs, routes, stops, buses
+- V5 LSTM ETA model (Keras) on live GPS features, with an ExtraTrees route-level model as backup
+- Journey state engine: map-matching to the route polyline, stop arrival/departure detection
+- ETA ranges from split conformal calibration
+- Weekly champion–challenger retraining: a new model only replaces the current one if it is clearly better on the newest trips; old versions can be rolled back
+
+---
+
+## Technology
 
 | Layer | Technology |
-| :--- | :--- |
-| **Frontend Mobile App** | Flutter (Dart), Flutter Map, Geolocator, SharedPreferences |
-| **Backend REST API** | Python, Django, Django REST Framework, SQLite |
-| **AI / Machine Learning** | Joblib, Scikit-Learn / PyTorch, NumPy |
-| **Mapping & GIS** | OpenStreetMap, LatLong2 |
+|---|---|
+| Mobile app | Flutter (Dart), flutter_map + OpenStreetMap, geolocator, dio, shared_preferences |
+| Backend | Python, Django 5, Django REST Framework, SimpleJWT, SQLite (PostgreSQL in production) |
+| AI / ML | TensorFlow / Keras (LSTM), scikit-learn (ExtraTrees), NumPy, pandas |
+| Data | GPS trips recorded by the team on the Thaliparamba – Cherupuzha route (`dataset/`) |
 
 ---
 
-## 📂 Project Structure
+## Project structure
 
 ```text
 TrackWay/
-├── backend/                  # Django REST API Backend
+├── backend/                     Django backend
 │   ├── api/
-│   │   ├── models.py         # Route, Bus, BusStop, GPSLog, Journey models
-│   │   ├── views.py          # API endpoints for GPS update & ETA queries
-│   │   ├── serializers.py    # Serializer definitions
-│   │   ├── services/
-│   │   │   └── eta_service.py# AI & Haversine ETA prediction engine
-│   │   └── ml_models/        # Exported Colab ML models (.pkl / .joblib)
-│   ├── manage.py
-│   └── trackway/             # Project settings & URLs
-│
-└── trackway_app/             # Flutter Mobile Application
-    └── lib/
-        ├── config/
-        │   ├── app_theme.dart# Concept 1 Mint & Emerald theme tokens
-        │   └── api_constants.dart
-        ├── models/           # Data models (Bus, GPS, RouteDetails)
-        ├── screens/
-        │   ├── home/         # Passenger HomeScreen & RouteDetailsScreen
-        │   ├── tracking/     # Live TrackingScreen with map overlay
-        │   ├── driver/       # DriverDashboard with broadcast switch
-        │   └── login/        # Mode selection & Driver Login
-        └── services/         # API Service & HTTP client
+│   │   ├── models.py            Route, Bus, BusStop, Driver, Journey, GPSLog
+│   │   ├── views.py, urls.py    REST API
+│   │   ├── services/            ETA service, journey state engine, ETA ranges, telemetry
+│   │   ├── ml_models/           V5 LSTM, scaler, live predictor, road polyline, stops
+│   │   ├── ml_pipeline/         weekly retraining (dataset, trainer, evaluation, registry)
+│   │   └── management/commands/ seed_data, retrain_eta_model, eta_model, simulate_gps_journeys
+│   ├── trackway/                settings and URLs
+│   ├── scripts/                 server update and weekly retrain scripts
+│   └── requirements.txt
+├── trackway_app/                Flutter app (passenger + driver)
+│   └── lib/
+│       ├── config/              API URL, theme
+│       ├── models/
+│       ├── screens/             home, search, tracking, driver, login
+│       └── services/            API, GPS broadcast, offline queue, tracking engine
+├── dataset/                     recorded GPS trips (CSV) and bus stop list
+├── verify_all.bat               run all checks and build the APK
+└── DEPLOYMENT.md                cloud server deployment guide
 ```
 
 ---
 
-## 🚀 Getting Started
+## Running it
 
-### 1. Prerequisites
-- [Flutter SDK](https://docs.flutter.dev/get-started/install) (v3.0+)
-- [Python 3.10+](https://www.python.org/downloads/)
-- [Git](https://git-scm.com/)
+### Requirements
+- Python 3.10 or newer
+- Flutter SDK 3.x and Android SDK (adb)
+- An Android phone (USB debugging on) and/or an Android emulator
 
----
+### 1. Backend
 
-### 2. Backend Setup (Django API)
+```bash
+cd backend
+python -m venv venv
+venv\Scripts\activate            # Windows
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py seed_data       # buses, route and stops
+python manage.py runserver 127.0.0.1:8000
+```
 
-1. Open terminal and navigate to the backend directory:
-   ```bash
-   cd backend
-   ```
+Check it in a browser: http://127.0.0.1:8000/api/routes/
 
-2. Create & activate a virtual environment:
-   ```bash
-   # Windows (PowerShell)
-   python -m venv venv
-   .\venv\Scripts\activate
-   ```
+To use a phone connected by USB with a backend on the laptop, run `adb reverse tcp:8000 tcp:8000` so the phone can reach it at `127.0.0.1:8000`. For a cloud server, see `DEPLOYMENT.md`.
 
-3. Install dependencies:
-   ```bash
-   pip install django djangorestframework django-cors-headers joblib scikit-learn numpy
-   ```
+### 2. App
 
-4. Run database migrations:
-   ```bash
-   python manage.py migrate
-   ```
+```bash
+cd trackway_app
+flutter pub get
+flutter build apk --release --dart-define=BACKEND_URL=http://127.0.0.1:8000
+adb install -r build/app/outputs/flutter-apk/app-release.apk
+```
 
-5. Start the backend server:
-   ```bash
-   python manage.py runserver 0.0.0.0:8000
-   ```
-   *The Django REST API will run at `http://localhost:8000/api/`*
+Or run it directly with `flutter run --dart-define=BACKEND_URL=http://127.0.0.1:8000`.
 
----
+New driver accounts can be created from the app ("New driver? Create an account") with the sign-up code set in `TRACKWAY_DRIVER_SIGNUP_CODE`.
 
-### 3. Mobile App Setup (Flutter)
+### Tests
 
-1. Open a new terminal and navigate to the app folder:
-   ```bash
-   cd trackway_app
-   ```
+```bash
+cd backend && python manage.py test api
+cd trackway_app && flutter analyze && flutter test
+```
 
-2. Get Flutter packages:
-   ```bash
-   flutter pub get
-   ```
-
-3. Launch on an Android Emulator / Connected Device:
-   ```bash
-   flutter run
-   ```
+`verify_all.bat` runs all of these and builds the release APK.
 
 ---
 
-## 🧠 ML Model Integration (Google Colab to Django)
+## Main API endpoints
 
-1. Export your trained model in Colab using `joblib`:
-   ```python
-   import joblib
-   joblib.dump(model, 'eta_model.pkl')
-   ```
-2. Place `eta_model.pkl` in `backend/api/ml_models/`.
-3. `eta_service.py` will automatically detect and load your ML model on server startup.
+| Method | Endpoint | Purpose |
+|---|---|---|
+| GET | `/api/routes/`, `/api/routes/<id>/details/` | Routes and their stops |
+| GET | `/api/buses/`, `/api/buses/available/` | Buses |
+| GET | `/api/search/` | Search buses by stop / route |
+| POST | `/api/auth/register/`, `/api/auth/login/` | Driver sign-up and login |
+| POST | `/api/journey/start/`, `/api/journey/stop/` | Start / end a trip |
+| POST | `/api/gps/update/`, `/api/gps/upload_batch/` | Send GPS points |
+| GET | `/api/gps/latest/<bus_id>/` | Latest position of a bus |
+| GET | `/api/buses/<bus_id>/eta/` | ETAs for the upcoming stops |
+| GET | `/api/ml/model-status/` | Which ETA model is active |
 
 ---
 
-## 📄 License
+## ETA model retraining
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+```bash
+python manage.py retrain_eta_model --dry-run     # see what would happen
+python manage.py retrain_eta_model               # train challengers, promote only if better
+python manage.py eta_model status                # active version
+python manage.py eta_model rollback              # go back to the previous version
+```
+
+Details: `backend/ML_RETRAINING.md`.

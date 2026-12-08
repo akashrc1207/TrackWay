@@ -11,6 +11,7 @@ from .tracking_config import (
     ETA_CACHE_TIMEOUT_SEC,
     SIGNAL_STALE_SEC,
     SIGNAL_LOST_SEC,
+    SIGNAL_BACKLOG_SEC,
 )
 
 logger = logging.getLogger("trackway.eta_engine")
@@ -43,6 +44,30 @@ class ETAEngine:
             return "stale"
         else:
             return "lost"
+
+    @staticmethod
+    def freshness_timestamp(log) -> Optional[datetime]:
+        """When did the server last hear from the bus?
+
+        Uses the SERVER receive time, so a driver phone whose clock is a little
+        off doesn't make a moving bus look "stale"/"lost". If the fix itself is
+        much older than when it arrived (an offline backlog replayed later), the
+        capture time is used instead, so old points never look live.
+        """
+        if log is None:
+            return None
+        cap = getattr(log, "captured_at", None) or getattr(log, "timestamp", None)
+        rec = getattr(log, "received_at", None)
+        if rec is None:
+            return cap
+        if cap is None:
+            return rec
+        try:
+            if (rec - cap).total_seconds() > SIGNAL_BACKLOG_SEC:
+                return cap
+        except TypeError:
+            return cap
+        return rec
 
     @staticmethod
     def calculate_confidence(
@@ -137,6 +162,7 @@ class ETAEngine:
         target_stop_order: int,
         direction_flag: int,
         last_log_time: Optional[datetime] = None,
+        next_stop_order: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Computes robust, smoothed, confidence-scored ETA for a specific stop.
@@ -152,6 +178,7 @@ class ETAEngine:
             target_stop_order=target_stop_order,
             direction_flag=direction_flag,
             bus_id=bus_id,
+            next_stop_order=next_stop_order,
         )
 
         signal_status = cls.get_signal_status(last_log_time)

@@ -1,7 +1,7 @@
 class ApiConstants {
   static const String baseUrl = String.fromEnvironment(
     'BACKEND_URL',
-    defaultValue: "http://34.14.132.119",
+    defaultValue: "http://8.234.73.243",
   );
 
   static const String routes = "$baseUrl/api/routes/";

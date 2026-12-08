@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="TrackWay" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Thaliparamba-Cherupuzha (real route, via Alakode)</name>
+    <trkseg>
+      <trkpt lat="12.0369964" lon="75.3600476"><name>Thaliparamba</name></trkpt>
+      <trkpt lat="12.0552859" lon="75.3741245"><name>Pushpagiri</name></trkpt>
+      <trkpt lat="12.0625245" lon="75.3770719"><name>Andikalam</name></trkpt>
+      <trkpt lat="12.0682852" lon="75.3820497"><name>Chenayannur</name></trkpt>
+      <trkpt lat="12.0701648" lon="75.3863047"><name>Kanhirangad</name></trkpt>
+      <trkpt lat="12.0852973" lon="75.3958202"><name>Poovam</name></trkpt>
+      <trkpt lat="12.0981931" lon="75.4047741"><name>Elemberam Para</name></trkpt>
+      <trkpt lat="12.1100416" lon="75.4101844"><name>Naadukani</name></trkpt>
+      <trkpt lat="12.1148037" lon="75.4145138"><name>Thettunna Road</name></trkpt>
+      <trkpt lat="12.1245663" lon="75.4238928"><name>Madakkaad</name></trkpt>
+      <trkpt lat="12.1318204" lon="75.4324608"><name>Ammankulam</name></trkpt>
+      <trkpt lat="12.1353962" lon="75.4408002"><name>Oduvallythattu Bus Stand</name></trkpt>
+      <trkpt lat="12.146973" lon="75.4429543"><name>Chanokund</name></trkpt>
+      <trkpt lat="12.149525" lon="75.4489789"><name>Vayattparamb Kavala</name></trkpt>
+      <trkpt lat="12.1533296" lon="75.4529955"><name>Balapuram</name></trkpt>
+      <trkpt lat="12.1590723" lon="75.4549243"><name>Meenpatty</name></trkpt>
+      <trkpt lat="12.1680284" lon="75.4628332"><name>Karuvanchal</name></trkpt>
+      <trkpt lat="12.1724237" lon="75.4657092"><name>Kallody</name></trkpt>
+      <trkpt lat="12.1810274" lon="75.4646913"><name>Kottayad Kavala</name></trkpt>
+      <trkpt lat="12.1892958" lon="75.4669909"><name>Alakode New Bazar</name></trkpt>
+      <trkpt lat="12.1921181" lon="75.4669031"><name>Alakode</name></trkpt>
+      <trkpt lat="12.1990196" lon="75.4630642"><name>Arangam</name></trkpt>
+      <trkpt lat="12.1989708" lon="75.458437"><name>Alakkode Panchayath Office</name></trkpt>
+      <trkpt lat="12.198222" lon="75.4480267"><name>Nellipara</name></trkpt>
+      <trkpt lat="12.2103223" lon="75.4400441"><name>Rayarome</name></trkpt>
+      <trkpt lat="12.2080982" lon="75.4341781"><name>Pallipadi</name></trkpt>
+      <trkpt lat="12.2095532" lon="75.4219067"><name>Poyil</name></trkpt>
+      <trkpt lat="12.2089057" lon="75.4128026"><name>Therthalli</name></trkpt>
+      <trkpt lat="12.2167328" lon="75.4035604"><name>Panamkutty</name></trkpt>
+      <trkpt lat="12.2240437" lon="75.396717"><name>Kodoppally</name></trkpt>
+      <trkpt lat="12.2369764" lon="75.3862672"><name>Kakkode</name></trkpt>
+      <trkpt lat="12.2370101" lon="75.3829858"><name>Peringala</name></trkpt>
+      <trkpt lat="12.2461202" lon="75.3769589"><name>Kallamkode</name></trkpt>
+      <trkpt lat="12.2549547" lon="75.3734764"><name>Manjakaad</name></trkpt>
+      <trkpt lat="12.2583749" lon="75.3663678"><name>Paakanjikaad</name></trkpt>
+      <trkpt lat="12.2623117" lon="75.363798"><name>Vaniyamkunnu</name></trkpt>
+      <trkpt lat="12.2727198" lon="75.3624317"><name>Cherupuzha Central Bazar</name></trkpt>
+      <trkpt lat="12.2744919" lon="75.3636561"><name>Cherupuzha Bus Stand</name></trkpt>
+    </trkseg>
+  </trk>
+</gpx>

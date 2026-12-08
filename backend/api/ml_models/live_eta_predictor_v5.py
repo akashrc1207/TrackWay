@@ -101,6 +101,10 @@ class LiveETAPredictorV5:
         self.pass_radius_m = float(pass_radius_m)
         self.history_keep_sec = float(history_keep_sec)
 
+        # Closest approach (m) to the current next stop so far; used to
+        # detect a stop that was passed without entering arrival_radius_m.
+        self._min_dist_to_next = np.inf
+
         self.history = pd.DataFrame(
             columns=[
                 "time",
@@ -128,6 +132,7 @@ class LiveETAPredictorV5:
             self.current_next_stop_number = 2
         else:
             self.current_next_stop_number = 37
+        self._min_dist_to_next = np.inf
 
 
     def next_stop_info(self):
@@ -143,36 +148,149 @@ class LiveETAPredictorV5:
         return match.iloc[0]
 
 
+    # --- next-stop tracking ------------------------------------------------
+    # A stop counts as reached when the bus enters arrival_radius_m (100 m),
+    # exactly as in training. Some stop coordinates sit off the road the bus
+    # takes (e.g. Andikalam ~240 m, stops 33-36 up to ~2 km), so the bus never
+    # enters 100 m and the old tracker stayed stuck on that stop for the rest
+    # of the trip. A stop is now also treated as passed when:
+    #   * the bus came within pass_radius_m and is now moving away, or
+    #   * the bus is moving away and is already closer to the following stop
+    #     than the stop itself is ("overtaken"), or
+    #   * the bus is inside arrival_radius_m of one of the next 8 stops
+    #     (covers GPS gaps and a bus that bypasses a stretch of stops).
+    PASS_MARGIN_M = 40.0
+    LOOKAHEAD_STOPS = 8
+
+    def _stop_row(self, stop_number):
+        match = self.stops[self.stops["stop_number"] == stop_number]
+        if len(match) == 0:
+            return None
+        return match.iloc[0]
+
+    def _step(self):
+        return 1 if self.direction == "forward" else -1
+
+    def _set_next(self, stop_number):
+        stop_number = int(stop_number)
+        if stop_number != self.current_next_stop_number:
+            self.current_next_stop_number = stop_number
+            self._min_dist_to_next = np.inf
+
+    def _advance(self):
+        """Move to the following stop. False when already at the last one."""
+        nxt = self.current_next_stop_number + self._step()
+        if self._stop_row(nxt) is None:
+            return False
+        self._set_next(nxt)
+        return True
+
+    def set_next_stop(self, stop_number):
+        """Force the next stop (e.g. from the server's map-matched journey state)."""
+        if self._stop_row(int(stop_number)) is not None:
+            self._set_next(stop_number)
+
     def determine_next_stop(self, latitude, longitude):
 
-        stop = self.next_stop_info()
+        for _ in range(len(self.stops)):
 
-        if stop is None:
-            return None
+            stop = self.next_stop_info()
 
-        distance = haversine_live_v5(
-            latitude,
-            longitude,
-            stop["latitude"],
-            stop["longitude"],
-        )
+            if stop is None:
+                return None
 
-        # Move to the following stop after entering
-        # the current stop arrival radius.
-        if distance <= self.arrival_radius_m:
+            distance = haversine_live_v5(
+                latitude,
+                longitude,
+                stop["latitude"],
+                stop["longitude"],
+            )
 
-            if self.direction == "forward":
+            if distance < self._min_dist_to_next:
+                self._min_dist_to_next = distance
 
-                if self.current_next_stop_number < 38:
-                    self.current_next_stop_number += 1
+            # Reached: entered the arrival radius (training definition).
+            if distance <= self.arrival_radius_m:
+                if not self._advance():
+                    break
+                # Re-check against the new next stop's distance only after
+                # the next fix (same behaviour as before for normal stops).
+                break
 
-            else:
+            # Already at one of the next few stops -> skip ahead to it.
+            jumped = False
+            for k in range(1, self.LOOKAHEAD_STOPS + 1):
+                ahead = self._stop_row(
+                    self.current_next_stop_number + k * self._step()
+                )
+                if ahead is None:
+                    break
+                d_ahead = haversine_live_v5(
+                    latitude, longitude, ahead["latitude"], ahead["longitude"]
+                )
+                if d_ahead <= self.arrival_radius_m:
+                    self._set_next(int(ahead["stop_number"]))
+                    self._advance()
+                    jumped = True
+                    break
+            if jumped:
+                break
 
-                if self.current_next_stop_number > 1:
-                    self.current_next_stop_number -= 1
+            moving_away = (
+                distance > self._min_dist_to_next + self.PASS_MARGIN_M
+            )
+            if not moving_away:
+                break
+
+            passed_close = self._min_dist_to_next <= self.pass_radius_m
+
+            overtaken = False
+            following = self._stop_row(
+                self.current_next_stop_number + self._step()
+            )
+            if following is not None:
+                d_following = haversine_live_v5(
+                    latitude, longitude,
+                    following["latitude"], following["longitude"],
+                )
+                gap = haversine_live_v5(
+                    stop["latitude"], stop["longitude"],
+                    following["latitude"], following["longitude"],
+                )
+                overtaken = d_following < gap
+
+            if passed_close or overtaken:
+                if not self._advance():
+                    break
+                # loop: the bus may have passed more than one stop
+                continue
+
+            break
 
         return self.next_stop_info()
 
+
+    def load_history(self, rows):
+        """Replace the history buffer with recorded fixes.
+
+        rows: iterable of dicts with time, latitude, longitude, speed_mps,
+        accuracy_m. Lets the server rebuild the 60 s window from the bus's
+        stored GPS logs instead of from whichever polls reached this process.
+        """
+        df = pd.DataFrame(
+            list(rows),
+            columns=["time", "latitude", "longitude", "speed_mps", "accuracy_m"],
+        )
+        if len(df):
+            df["time"] = pd.to_datetime(df["time"], utc=True)
+            df = (
+                df.sort_values("time")
+                .drop_duplicates(subset=["time"], keep="last")
+                .reset_index(drop=True)
+            )
+            cutoff = df["time"].max() - pd.Timedelta(seconds=self.history_keep_sec)
+            df = df[df["time"] >= cutoff].reset_index(drop=True)
+        self.history = df
 
 
     def _nearest_history_point(self, target_time, max_error_sec=4.0):
@@ -421,6 +539,7 @@ class LiveETAPredictorV5:
         longitude,
         speed_mps,
         accuracy_m,
+        next_stop_number=None,
     ):
 
         timestamp = pd.to_datetime(
@@ -468,10 +587,30 @@ class LiveETAPredictorV5:
             .reset_index(drop=True)
         )
 
-        next_stop = self.determine_next_stop(
-            latitude,
-            longitude,
+        return self._predict(
+            timestamp, latitude, longitude, next_stop_number
         )
+
+    def predict_latest(self, next_stop_number=None):
+        """Predict from the newest point already in history (see load_history)."""
+        if len(self.history) == 0:
+            return {"status": "collecting_history", "history_seconds": 0.0}
+        last = self.history.iloc[-1]
+        return self._predict(
+            last["time"], last["latitude"], last["longitude"], next_stop_number
+        )
+
+    def _predict(self, timestamp, latitude, longitude, next_stop_number=None):
+
+        if next_stop_number is not None:
+            # The caller (server journey state) knows which stop is next.
+            self.set_next_stop(next_stop_number)
+            next_stop = self.next_stop_info()
+        else:
+            next_stop = self.determine_next_stop(
+                latitude,
+                longitude,
+            )
 
         if next_stop is None:
             return {

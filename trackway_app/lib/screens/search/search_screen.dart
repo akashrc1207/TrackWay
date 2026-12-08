@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../models/bus.dart';
 import '../../services/api_service.dart';
@@ -22,10 +23,19 @@ class _SearchScreenState extends State<SearchScreen> {
     _performSearch("");
   }
 
+  Timer? _debounce;
+  int _seq = 0;
+
+  void _onQueryChanged(String query) {
+    _debounce?.cancel();
+    _debounce = Timer(const Duration(milliseconds: 350), () => _performSearch(query));
+  }
+
   Future<void> _performSearch(String query) async {
+    final seq = ++_seq;
     setState(() => _isLoading = true);
     final results = await _apiService.searchBus(query);
-    if (!mounted) return;
+    if (!mounted || seq != _seq) return;
     setState(() {
       _searchResults = results;
       _isLoading = false;
@@ -34,6 +44,7 @@ class _SearchScreenState extends State<SearchScreen> {
 
   @override
   void dispose() {
+    _debounce?.cancel();
     _searchController.dispose();
     super.dispose();
   }
@@ -51,7 +62,7 @@ class _SearchScreenState extends State<SearchScreen> {
             padding: const EdgeInsets.all(16.0),
             child: TextField(
               controller: _searchController,
-              onChanged: (val) => _performSearch(val.trim()),
+              onChanged: (val) => _onQueryChanged(val.trim()),
               decoration: InputDecoration(
                 hintText: "Search bus number, route name, or location...",
                 prefixIcon: const Icon(Icons.search),

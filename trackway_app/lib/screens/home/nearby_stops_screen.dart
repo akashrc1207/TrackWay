@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
@@ -7,6 +8,7 @@ import '../../models/route_details.dart';
 import '../../models/route_stop.dart';
 import '../../services/api_service.dart';
 import '../../services/location_permission_service.dart';
+import '../../services/route_eta_service.dart';
 import '../tracking/tracking_screen.dart';
 
 class NearbyStopsScreen extends StatefulWidget {
@@ -21,8 +23,10 @@ class NearbyStopsItem {
   final RouteStop stop;
   final int stopOrder;
   final double distanceKm;
-  final String? etaText;
-  final double? etaMinutes;
+  String? etaText;
+  double? etaMinutes;
+  int? etaBusId;
+  String? etaBusLabel;
 
   NearbyStopsItem({
     required this.stop,
@@ -38,7 +42,10 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
   bool isLoading = true;
   RouteDetails? routeDetails;
   List<NearbyStopsItem> nearbyStops = [];
-  Map<int, Map<String, dynamic>> etaMap = {};
+  RouteEtaSnapshot _etas = RouteEtaSnapshot.empty;
+  bool _etasLoaded = false;
+  bool _isRefreshingEtas = false;
+  Timer? _etaTimer;
 
   // Default to Thaliparamba route origin coordinate
   double userLat = 12.0369964;
@@ -51,6 +58,49 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
   void initState() {
     super.initState();
     initLocationAndLoadStops();
+    // ETAs change every few seconds while a bus is moving; distances don't.
+    _etaTimer = Timer.periodic(const Duration(seconds: 8), (_) => _refreshEtas());
+  }
+
+  @override
+  void dispose() {
+    _etaTimer?.cancel();
+    super.dispose();
+  }
+
+  void _applyEtas() {
+    for (final item in nearbyStops) {
+      final e = _etas.forStop(stopId: item.stop.id, stopOrder: item.stopOrder);
+      item.etaText = e?.text;
+      item.etaMinutes = e?.minutes;
+      item.etaBusId = e?.busId;
+      item.etaBusLabel = e?.busLabel;
+    }
+  }
+
+  Future<void> _refreshEtas() async {
+    if (_isRefreshingEtas || nearbyStops.isEmpty) return;
+    _isRefreshingEtas = true;
+    try {
+      final snap = await RouteEtaService.fetch(apiService, routeId: widget.routeId);
+      if (!mounted) return;
+      setState(() {
+        _etas = snap;
+        _etasLoaded = true;
+        _applyEtas();
+      });
+    } finally {
+      _isRefreshingEtas = false;
+    }
+  }
+
+  String _etaLabel(NearbyStopsItem item) {
+    if (item.etaText != null) {
+      final who = (_etas.activeBusCount > 1 && item.etaBusLabel != null) ? " · ${item.etaBusLabel}" : "";
+      return "AI ETA: ${item.etaText}$who";
+    }
+    if (!_etasLoaded) return "AI ETA: Calculating...";
+    return _etas.activeBusCount == 0 ? "No bus running now" : "AI ETA: unavailable";
   }
 
   bool _isValidRegion(double lat, double lng) {
@@ -112,22 +162,7 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
         setState(() => isLoading = false);
         return;
       }
-      final busesData = await apiService.searchBus("");
-
-      int activeBusId = 7;
-      if (busesData.isNotEmpty) {
-        activeBusId = busesData.first.id;
-      }
-
-      final busEtaData = await apiService.fetchBusEta(activeBusId);
-
-      if (busEtaData != null && busEtaData["stops_eta"] != null) {
-        List stopsEtaList = busEtaData["stops_eta"];
-        for (var item in stopsEtaList) {
-          int order = item["stop_order"] ?? 0;
-          etaMap[order] = item;
-        }
-      }
+      final snap = await RouteEtaService.fetch(apiService, routeId: widget.routeId);
 
       List<NearbyStopsItem> items = [];
       for (int i = 0; i < data.stops.length; i++) {
@@ -135,19 +170,10 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
         final stopOrder = i + 1;
         final dist = _haversine(userLat, userLng, stop.latitude, stop.longitude);
 
-        String? etaText;
-        double? etaMinutes;
-        if (etaMap.containsKey(stopOrder)) {
-          etaText = etaMap[stopOrder]!["eta_text"];
-          etaMinutes = (etaMap[stopOrder]!["eta_minutes"] as num?)?.toDouble();
-        }
-
         items.add(NearbyStopsItem(
           stop: stop,
           stopOrder: stopOrder,
           distanceKm: dist,
-          etaText: etaText,
-          etaMinutes: etaMinutes,
         ));
       }
 
@@ -158,6 +184,9 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
       setState(() {
         routeDetails = data;
         nearbyStops = items;
+        _etas = snap;
+        _etasLoaded = true;
+        _applyEtas();
         isLoading = false;
       });
     } catch (e) {
@@ -376,7 +405,7 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
                                     const Icon(Icons.auto_awesome_rounded, color: AppTheme.primaryEmerald, size: 16),
                                     const SizedBox(width: 6),
                                     Text(
-                                      item.etaText != null ? "AI ETA: ${item.etaText}" : "AI ETA: Calculating...",
+                                      _etaLabel(item),
                                       style: const TextStyle(
                                         fontWeight: FontWeight.w700,
                                         fontSize: 13,
@@ -396,9 +425,18 @@ class _NearbyStopsScreenState extends State<NearbyStopsScreen> {
                                   icon: const Icon(Icons.my_location_rounded, size: 14),
                                   label: const Text("Track Bus", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                                   onPressed: () {
+                                    // Track the bus this ETA comes from (not a hard-coded bus id).
+                                    final busId = item.etaBusId ??
+                                        (_etas.byStopId.values.isNotEmpty ? _etas.byStopId.values.first.busId : null);
+                                    if (busId == null) {
+                                      ScaffoldMessenger.of(context).showSnackBar(
+                                        const SnackBar(content: Text("No bus is running on this route right now.")),
+                                      );
+                                      return;
+                                    }
                                     Navigator.push(
                                       context,
-                                      MaterialPageRoute(builder: (_) => const TrackingScreen(busId: 1)),
+                                      MaterialPageRoute(builder: (_) => TrackingScreen(busId: busId, isInitialActive: true)),
                                     );
                                   },
                                 ),

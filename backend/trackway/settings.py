@@ -10,6 +10,7 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
+import os
 from pathlib import Path
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
@@ -20,12 +21,24 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # See https://docs.djangoproject.com/en/6.0/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-npuag9zfc8-%3)^(4va81r+8kq2$gp7npeeobp!3t()ro@ewez'
+SECRET_KEY = os.environ.get(
+    "DJANGO_SECRET_KEY",
+    # Fallback keeps existing login tokens/sessions valid. Set DJANGO_SECRET_KEY
+    # on the server (see deploy/DEPLOY.md) for a proper secret.
+    'django-insecure-npuag9zfc8-%3)^(4va81r+8kq2$gp7npeeobp!3t()ro@ewez',
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = False
+DEBUG = os.environ.get("DJANGO_DEBUG", "False").lower() in ("1", "true", "yes")
 
-ALLOWED_HOSTS = ["34.14.132.119"]
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.environ.get(
+        "DJANGO_ALLOWED_HOSTS",
+        "8.234.73.243,34-14-132-119.sslip.io,localhost,127.0.0.1,10.0.2.2",
+    ).split(",")
+    if h.strip()
+]
 
 
 
@@ -138,3 +151,47 @@ REST_FRAMEWORK = {
         "rest_framework.permissions.AllowAny",
     ),
 }
+
+
+# Logging: everything goes to stdout/stderr (journald on the server).
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"simple": {"format": "%(asctime)s %(levelname)s %(name)s: %(message)s"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "simple"}},
+    "root": {"handlers": ["console"], "level": os.environ.get("DJANGO_LOG_LEVEL", "INFO")},
+    "loggers": {"django": {"handlers": ["console"], "level": "WARNING", "propagate": False}},
+}
+
+# Honest ETA ranges: show "5-8 min" instead of "6 min" once the weekly job
+# has calibrated the active model (see backend/ML_RETRAINING.md).
+TRACKWAY_ETA_RANGE_IN_TEXT = True
+
+# The migrations use BigAutoField ids (created with Django 6). Setting this
+# explicitly keeps Django 5.x (on the server) in agreement with them.
+DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+# Code a new driver must enter to create an account in the app.
+# Change it on the server: Environment=TRACKWAY_DRIVER_SIGNUP_CODE=... in
+# trackway.service. Set it to an empty string to turn driver sign-up off.
+TRACKWAY_DRIVER_SIGNUP_CODE = os.environ.get("TRACKWAY_DRIVER_SIGNUP_CODE", "TRACKWAY-DRIVER-2026")
+
+# Shared cache for live-tracking state (map-matching position, ETA smoothing,
+# sign-up rate limit). Django's default in-memory cache is PER PROCESS, so with
+# several gunicorn workers each worker kept its own copy of the bus position:
+# one worker froze near Chenayannur while another followed the bus, and the
+# passenger marker jumped between the two (2026-10-02). A file cache is shared
+# by all workers on this machine. Tests keep the in-memory cache so runs stay
+# isolated from each other.
+import sys as _sys
+if "test" in _sys.argv:
+    CACHES = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}}
+else:
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.filebased.FileBasedCache",
+            "LOCATION": os.environ.get("TRACKWAY_CACHE_DIR", str(BASE_DIR / ".trackway_cache")),
+            "TIMEOUT": 6 * 3600,
+            "OPTIONS": {"MAX_ENTRIES": 5000},
+        }
+    }

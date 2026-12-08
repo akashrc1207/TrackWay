@@ -13,7 +13,11 @@ MAX_JUMP_METERS_3SEC = 200.0
 
 # Signal status thresholds (in seconds)
 SIGNAL_STALE_SEC = 15
-SIGNAL_LOST_SEC = 45
+SIGNAL_LOST_SEC = 60
+
+# A GPS fix that reached the server more than this many seconds after it was
+# captured is treated as backlog (judged by capture time, not receive time).
+SIGNAL_BACKLOG_SEC = 120
 
 # Exponential Moving Average (EMA) alpha factor for ETA smoothing (0.0 < alpha <= 1.0)
 EMA_ALPHA = 0.35

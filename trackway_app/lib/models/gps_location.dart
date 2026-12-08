@@ -14,6 +14,12 @@ class GpsLocation {
 
   final double? heading;
 
+  /// Direction of the road at the snapped bus position (backend map-matching).
+  final double? roadBearing;
+
+  /// 0 = Thaliparamba -> Cherupuzha, 1 = Cherupuzha -> Thaliparamba.
+  final int? directionFlag;
+
   GpsLocation({
     required this.latitude,
     required this.longitude,
@@ -26,6 +32,8 @@ class GpsLocation {
     this.activeJourney = true,
     this.journeyId,
     this.status = "live",
+    this.roadBearing,
+    this.directionFlag,
   });
 
   factory GpsLocation.inactive() {
@@ -71,6 +79,9 @@ class GpsLocation {
       activeJourney: parsedActiveJourney,
       journeyId: jId,
       status: (json["status"] as String?) ?? "live",
+      roadBearing: (json["road_bearing"] as num?)?.toDouble(),
+      directionFlag: (json["direction_flag"] as num?)?.toInt() ??
+          (json["direction"] == "REVERSE" ? 1 : (json["direction"] == "FORWARD" ? 0 : null)),
     );
   }
 

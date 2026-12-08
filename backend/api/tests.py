@@ -415,6 +415,8 @@ class InactiveBusStateTest(TestCase):
 class LiveTrackingPipelineTest(TestCase):
 
     def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
         from django.contrib.auth.models import User
         from api.models import Driver, Journey
         self.client = APIClient()
@@ -704,3 +706,137 @@ class CriticalFieldFixesTest(TestCase):
 
 
 
+
+
+class SignalFreshnessAndRangeTest(TestCase):
+    """2026-10-01: live tracking must not flip to 'lost' because of phone clock
+    skew, and ETA ranges must show (flagged provisional) before calibration."""
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from django.core.cache import cache
+        from .models import Driver, Journey
+        cache.clear()
+        self.route = Route.objects.create(route_name="Thaliparamba - Cherupuzha", start_location="Thaliparamba",
+                                          end_location="Cherupuzha", total_distance=45.0)
+        self.bus = Bus.objects.create(bus_number="KL-59-M-6555", capacity=50, route=self.route, status="Active")
+        BusStop.objects.create(stop_name="Thaliparamba", latitude=12.0369964, longitude=75.3600476,
+                               route=self.route, stop_order=1)
+        BusStop.objects.create(stop_name="Karuvanchal", latitude=12.1680284, longitude=75.4628332,
+                               route=self.route, stop_order=17)
+        self.user = User.objects.create_user(username="drv_fresh", password="pass")
+        self.driver = Driver.objects.create(user=self.user, phone="+919000000001", assigned_bus=self.bus)
+        self.journey = Journey.objects.create(bus=self.bus, driver=self.driver, is_active=True)
+
+    def test_phone_clock_behind_still_live(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        now = timezone.now()
+        GPSLog.objects.create(bus=self.bus, journey=self.journey, latitude=12.0372, longitude=75.3601,
+                              speed=20.0, captured_at=now - timedelta(seconds=50), received_at=now)
+        data = APIClient().get(reverse("latest-gps", kwargs={"bus_id": self.bus.id})).json()
+        self.assertEqual(data["signal_status"], "live")
+        eta = APIClient().get(reverse("bus-eta", kwargs={"bus_id": self.bus.id})).json()
+        self.assertEqual(eta["signal_status"], "live")
+        self.assertTrue(eta["active_journey"])
+
+    def test_old_backlog_point_is_not_live(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        now = timezone.now()
+        GPSLog.objects.create(bus=self.bus, journey=self.journey, latitude=12.0372, longitude=75.3601,
+                              speed=20.0, captured_at=now - timedelta(minutes=10), received_at=now)
+        data = APIClient().get(reverse("latest-gps", kwargs={"bus_id": self.bus.id})).json()
+        self.assertEqual(data["signal_status"], "lost")
+        self.assertTrue(data["active_journey"])  # lost signal != journey ended
+
+    def test_phone_clock_ahead_not_rejected(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        client = APIClient()
+        client.force_authenticate(user=self.user)
+        ahead = timezone.now() + timedelta(seconds=8)  # phone clock 8 s fast
+        url = reverse("gps-update")
+        r1 = client.post(url, {"latitude": 12.0370, "longitude": 75.3600, "speed": 20, "accuracy": 8,
+                               "captured_at": ahead.isoformat()}, format="json")
+        self.assertEqual(r1.status_code, 201)
+        r2 = client.post(url, {"latitude": 12.03718, "longitude": 75.36003, "speed": 20, "accuracy": 8,
+                               "captured_at": (ahead + timedelta(seconds=3)).isoformat()}, format="json")
+        self.assertEqual(r2.status_code, 201, r2.content)
+
+    def test_provisional_range_before_calibration(self):
+        from unittest import mock
+        from .services import eta_interval
+        with mock.patch.object(eta_interval, "_current_calibration", return_value=None):
+            rng = eta_interval.eta_range(8.0)
+        self.assertFalse(rng["eta_range_calibrated"])
+        self.assertTrue(rng["eta_range_provisional"])
+        self.assertLess(rng["eta_low_minutes"], 8.0)
+        self.assertGreater(rng["eta_high_minutes"], 8.0)
+        self.assertIn("–", rng["eta_range_text"])
+
+    def test_provisional_range_can_be_disabled(self):
+        from unittest import mock
+        from django.test import override_settings
+        from .services import eta_interval
+        with override_settings(TRACKWAY_ETA_PROVISIONAL_RANGE=False), \
+                mock.patch.object(eta_interval, "_current_calibration", return_value=None):
+            rng = eta_interval.eta_range(8.0)
+        self.assertIsNone(rng["eta_range_text"])
+
+
+class MapMatchFreezeTest(TestCase):
+    """2026-10-02 (Nayana, journey 128): one fast fix near Chenayannur was
+    rejected by the 130 km/h check and the server map-matcher stayed frozen
+    there for the rest of the trip, because dt was measured from the last
+    PROCESSED fix (always ~2 s) instead of the last ACCEPTED position."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+
+    def _drive(self, journey_id, start_idx, end_idx, step, start_ts=None):
+        from datetime import timedelta
+        from django.utils import timezone
+        from api.services.journey_state_engine import load_road_polyline, match_latest_position
+        poly = load_road_polyline()
+        ts = start_ts or timezone.now()
+        seg = None
+        for i in range(start_idx, end_idx, step):
+            p = poly[i]
+            _, _, seg, _ = match_latest_position(1, journey_id, 0, p["latitude"], p["longitude"], ts)
+            ts += timedelta(seconds=2)
+        return seg, ts
+
+    def test_fast_bus_does_not_freeze_matcher(self):
+        # ~5 polyline points (~70 m) every 2 s = ~125 km/h, then normal speed.
+        seg, ts = self._drive(9001, 300, 420, 5)
+        seg, ts = self._drive(9001, 420, 900, 2, start_ts=ts)
+        self.assertGreaterEqual(seg, 880, "matcher must follow the bus after a fast stretch")
+
+    def test_single_glitch_does_not_freeze_matcher(self):
+        from datetime import timedelta
+        from api.services.journey_state_engine import load_road_polyline, match_latest_position
+        poly = load_road_polyline()
+        seg, ts = self._drive(9002, 300, 400, 2)
+        # One glitch 1.5 km ahead (rejected) ...
+        g = poly[500]
+        _, _, gseg, _ = match_latest_position(1, 9002, 0, g["latitude"], g["longitude"], ts)
+        self.assertLess(gseg, 420)
+        # ... and the bus carries on normally: it must keep being tracked.
+        seg, ts = self._drive(9002, 400, 600, 2, start_ts=ts + timedelta(seconds=2))
+        self.assertGreaterEqual(seg, 580)
+
+    def test_repeated_rejections_reanchor(self):
+        # State thinks the bus is at 300; the phone keeps reporting ~3 km ahead
+        # on the road. After a few fixes the matcher must trust the GPS.
+        from datetime import timedelta
+        from api.services.journey_state_engine import load_road_polyline, match_latest_position
+        poly = load_road_polyline()
+        seg, ts = self._drive(9003, 280, 302, 2)
+        far = None
+        for k in range(8):
+            p = poly[520 + k]
+            _, _, far, _ = match_latest_position(1, 9003, 0, p["latitude"], p["longitude"], ts)
+            ts += timedelta(milliseconds=500)
+        self.assertGreaterEqual(far, 515)

@@ -1,5 +1,3 @@
-import 'package:flutter/foundation.dart';
-
 class TimeUtils {
   /// Safely parses an ISO-8601 timestamp string or legacy 12-hour clock string
   /// and returns a DateTime object converted to local device time.
@@ -74,14 +72,6 @@ class TimeUtils {
     final minute = dtLocal.minute.toString().padLeft(2, '0');
     final period = dtLocal.hour >= 12 ? "PM" : "AM";
     final formatted = "$hour:$minute $period";
-
-    final now = DateTime.now();
-    debugPrint("[ETA_DEBUG] raw arrival_time received: $strInput");
-    debugPrint("[ETA_DEBUG] parsed UTC value: $dtUtc");
-    debugPrint("[ETA_DEBUG] local DateTime after toLocal(): $dtLocal");
-    debugPrint("[ETA_DEBUG] final displayed time: $formatted");
-    debugPrint("[ETA_DEBUG] device DateTime.now(): $now");
-    debugPrint("[ETA_DEBUG] device timezone/offset: ${now.timeZoneName} / ${now.timeZoneOffset}");
 
     return formatted;
   }

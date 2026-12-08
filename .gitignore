@@ -28,3 +28,21 @@ flutter_app_old/
 .DS_Store
 Thumbs.db
 trackway_app/*.png
+
+# ETA model retraining (versions, cache, logs)
+backend/api/ml_models/registry/
+backend/logs/
+# Shared live-tracking cache (Django FileBasedCache)
+backend/.trackway_cache/
+
+# Personal / private files - keep off GitHub
+Claude outputs/
+backend/*.sqlite3
+backend/*.sqlite3.bak
+verify_report.txt
+push_to_github.bat
+trackway_app/hs_err_*.log
+demo/
+run_local_server.bat
+setup_local_server.bat
+reconnect_devices.bat

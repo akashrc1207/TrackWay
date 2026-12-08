@@ -5,6 +5,10 @@ import '../../services/api_service.dart';
 import '../../services/gps_broadcast_service.dart';
 import '../driver/bus_selection_screen.dart';
 import '../driver/driver_dashboard.dart';
+import 'driver_register.dart';
+
+/// True in `flutter build --release`; no import needed.
+const bool _isReleaseBuild = bool.fromEnvironment('dart.vm.product');
 
 class DriverLogin extends StatefulWidget {
   const DriverLogin({super.key});
@@ -34,6 +38,18 @@ class _DriverLoginState extends State<DriverLogin> {
       _savedUsername = prefs.getString("username");
       if (_savedUsername != null && _savedUsername!.isNotEmpty) {
         _usernameController.text = _savedUsername!;
+      }
+
+      // "Keep me logged in": if a saved login token is still valid, skip the
+      // login form. No password is stored on the phone, only the token.
+      final remember = prefs.getBool("remember_driver") ?? false;
+      final token = prefs.getString("token");
+      if (remember && token != null && token.isNotEmpty) {
+        final activeJourney = await _apiService.getActiveJourney();
+        if (activeJourney != null && mounted) {
+          await _openDriverHome(activeJourney);
+          return;
+        }
       }
     } catch (e) {
       debugPrint("Error loading saved credentials: $e");
@@ -107,6 +123,45 @@ class _DriverLoginState extends State<DriverLogin> {
     );
   }
 
+  /// After a successful login / sign-up / auto-login: resume the active trip
+  /// if there is one, otherwise go to bus selection.
+  Future<void> _openDriverHome(Map<String, dynamic>? activeJourney) async {
+    if (activeJourney != null && activeJourney["has_active_journey"] == true) {
+      final parsedJourneyId = activeJourney["journey_id"] != null
+          ? int.tryParse(activeJourney["journey_id"].toString())
+          : null;
+      final parsedBusId = activeJourney["bus_id"] != null
+          ? int.tryParse(activeJourney["bus_id"].toString())
+          : null;
+
+      if (parsedJourneyId != null && parsedBusId != null) {
+        debugPrint("[DEBUG_LOG] restoreActiveSession()");
+        await GpsBroadcastService.instance.restoreActiveSession(
+          activeJourneyId: parsedJourneyId,
+          busId: parsedBusId,
+          busName: activeJourney["bus_name"]?.toString(),
+          busNumber: activeJourney["bus_number"]?.toString(),
+          routeName: activeJourney["route_name"]?.toString(),
+        );
+
+        debugPrint("[DEBUG_LOG] Navigation Decision: Open DriverDashboard");
+        if (!mounted) return;
+        debugPrint("[DEBUG_LOG] Final Screen: DriverDashboard");
+        Navigator.of(context).pushReplacement(
+          MaterialPageRoute(builder: (_) => const DriverDashboard()),
+        );
+        return;
+      }
+    }
+
+    debugPrint("[DEBUG_LOG] Navigation Decision: Open BusSelectionScreen");
+    if (!mounted) return;
+    debugPrint("[DEBUG_LOG] Final Screen: BusSelectionScreen");
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const BusSelectionScreen()),
+    );
+  }
+
   Future<void> _handleLogin() async {
     final username = _usernameController.text.trim();
     final password = _passwordController.text;
@@ -131,44 +186,9 @@ class _DriverLoginState extends State<DriverLogin> {
       await prefs.setString("username", username);
 
       debugPrint("[DEBUG_LOG] LOGIN SUCCESS");
-      debugPrint("[DEBUG_LOG] Calling /api/journey/active/");
       final activeJourney = await _apiService.getActiveJourney();
-      debugPrint("[DEBUG_LOG] Server Response: $activeJourney");
-
-      if (activeJourney != null && activeJourney["has_active_journey"] == true) {
-        final parsedJourneyId = activeJourney["journey_id"] != null
-            ? int.tryParse(activeJourney["journey_id"].toString())
-            : null;
-        final parsedBusId = activeJourney["bus_id"] != null
-            ? int.tryParse(activeJourney["bus_id"].toString())
-            : null;
-
-        if (parsedJourneyId != null && parsedBusId != null) {
-          debugPrint("[DEBUG_LOG] restoreActiveSession()");
-          await GpsBroadcastService.instance.restoreActiveSession(
-            activeJourneyId: parsedJourneyId,
-            busId: parsedBusId,
-            busName: activeJourney["bus_name"]?.toString(),
-            busNumber: activeJourney["bus_number"]?.toString(),
-            routeName: activeJourney["route_name"]?.toString(),
-          );
-
-          debugPrint("[DEBUG_LOG] Navigation Decision: Open DriverDashboard");
-          if (!mounted) return;
-          debugPrint("[DEBUG_LOG] Final Screen: DriverDashboard");
-          Navigator.of(context).pushReplacement(
-            MaterialPageRoute(builder: (_) => const DriverDashboard()),
-          );
-          return;
-        }
-      }
-
-      debugPrint("[DEBUG_LOG] Navigation Decision: Open BusSelectionScreen");
       if (!mounted) return;
-      debugPrint("[DEBUG_LOG] Final Screen: BusSelectionScreen");
-      Navigator.of(context).pushReplacement(
-        MaterialPageRoute(builder: (_) => const BusSelectionScreen()),
-      );
+      await _openDriverHome(activeJourney);
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -176,6 +196,15 @@ class _DriverLoginState extends State<DriverLogin> {
           backgroundColor: Colors.redAccent,
         ),
       );
+    }
+  }
+
+  Future<void> _openSignUp() async {
+    final created = await Navigator.of(context).push<bool>(
+      MaterialPageRoute(builder: (_) => const DriverRegister()),
+    );
+    if (created == true && mounted) {
+      await _openDriverHome(null);
     }
   }
 
@@ -294,7 +323,7 @@ class _DriverLoginState extends State<DriverLogin> {
                   },
                 ),
                 const Text(
-                  "Remember username",
+                  "Keep me logged in",
                   style: TextStyle(fontSize: 13, color: AppTheme.textPrimary, fontWeight: FontWeight.w600),
                 ),
               ],
@@ -325,6 +354,19 @@ class _DriverLoginState extends State<DriverLogin> {
               ),
             ),
 
+            const SizedBox(height: 12),
+            TextButton.icon(
+              onPressed: _isLoading ? null : _openSignUp,
+              icon: const Icon(Icons.person_add_alt_1_rounded, color: AppTheme.primaryEmerald),
+              label: const Text(
+                "New driver? Create an account",
+                style: TextStyle(fontWeight: FontWeight.w700, color: AppTheme.primaryEmerald),
+              ),
+            ),
+
+            // Quick demo accounts are for testing only: hidden in release builds
+            // so real users never see test passwords.
+            if (!_isReleaseBuild) ...[
             const SizedBox(height: 24),
             const Divider(),
             const SizedBox(height: 12),
@@ -358,6 +400,7 @@ class _DriverLoginState extends State<DriverLogin> {
                 ),
               ],
             ),
+            ],
           ],
         ),
       ),

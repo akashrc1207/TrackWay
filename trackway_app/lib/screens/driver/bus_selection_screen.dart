@@ -7,6 +7,7 @@ import '../../services/api_service.dart';
 import '../../services/gps_broadcast_service.dart';
 import 'driver_dashboard.dart';
 import '../login/login_screen.dart';
+import '../../services/driver_session.dart';
 
 class BusSelectionScreen extends StatefulWidget {
   const BusSelectionScreen({super.key});
@@ -108,7 +109,7 @@ class _BusSelectionScreenState extends State<BusSelectionScreen> {
             tooltip: "Log Out",
             onPressed: () async {
               final prefs = await SharedPreferences.getInstance();
-              await prefs.clear();
+              await clearDriverSession(prefs);
               if (!context.mounted) return;
               Navigator.of(context).pushAndRemoveUntil(
                 MaterialPageRoute(builder: (_) => const LoginScreen()),

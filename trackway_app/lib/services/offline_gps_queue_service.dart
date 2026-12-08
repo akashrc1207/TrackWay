@@ -6,6 +6,7 @@ import 'api_service.dart';
 class OfflineGpsQueueService {
   static const String _queueKey = "offline_gps_queue";
   static bool _isFlushing = false;
+  static const int _maxQueued = 300;
 
   /// Generate a unique idempotency key for every recorded GPS point.
   static String generateRecordId({required int busId, required int? journeyId, required DateTime timestamp}) {
@@ -46,8 +47,10 @@ class OfflineGpsQueueService {
       final prefs = await SharedPreferences.getInstance();
       List<String> rawQueue = prefs.getStringList(_queueKey) ?? [];
       rawQueue.add(jsonEncode(record));
-      if (rawQueue.length > 50) {
-        rawQueue = rawQueue.sublist(rawQueue.length - 50);
+      // Keep up to ~10 minutes of fixes (one every ~2 s) while there is no
+      // network, so a trip through a dead zone still arrives complete.
+      if (rawQueue.length > _maxQueued) {
+        rawQueue = rawQueue.sublist(rawQueue.length - _maxQueued);
       }
       await prefs.setStringList(_queueKey, rawQueue);
       debugPrint("[GPS_QUEUE] Enqueued local record $deviceRecordId (Total pending: ${rawQueue.length})");

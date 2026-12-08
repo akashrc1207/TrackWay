@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import '../../config/app_theme.dart';
 import '../../models/bus.dart';
@@ -19,6 +20,41 @@ class _HomeScreenState extends State<HomeScreen> {
   final ApiService apiService = ApiService();
   List<Bus> buses = [];
   bool isLoadingSearch = false;
+
+  // Search debounce: wait until the user stops typing before calling the API,
+  // and ignore responses that arrive for an older query.
+  Timer? _searchDebounce;
+  int _searchSeq = 0;
+
+  @override
+  void dispose() {
+    _searchDebounce?.cancel();
+    super.dispose();
+  }
+
+  void _onSearchChanged(String value) {
+    _searchDebounce?.cancel();
+    final query = value.trim();
+    if (query.isEmpty) {
+      _searchSeq++;
+      setState(() {
+        buses = [];
+        isLoadingSearch = false;
+      });
+      return;
+    }
+    _searchDebounce = Timer(const Duration(milliseconds: 350), () async {
+      final seq = ++_searchSeq;
+      if (!mounted) return;
+      setState(() => isLoadingSearch = true);
+      final result = await apiService.searchBus(query);
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        buses = result;
+        isLoadingSearch = false;
+      });
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -171,21 +207,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         enabledBorder: InputBorder.none,
                         focusedBorder: InputBorder.none,
                       ),
-                      onChanged: (value) async {
-                        if (value.isNotEmpty) {
-                          setState(() => isLoadingSearch = true);
-                          final result = await apiService.searchBus(value);
-                          setState(() {
-                            buses = result;
-                            isLoadingSearch = false;
-                          });
-                        } else {
-                          setState(() {
-                            buses = [];
-                            isLoadingSearch = false;
-                          });
-                        }
-                      },
+                      onChanged: _onSearchChanged,
                     ),
                   ),
                 ],

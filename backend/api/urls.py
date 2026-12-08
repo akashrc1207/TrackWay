@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views
+from . import views_ml
 
 urlpatterns = [
     path("routes/", views.route_list, name="route-list"),
@@ -17,6 +18,8 @@ urlpatterns = [
     path("journey/stop/", views.stop_journey, name="stop-journey"),
     path("journey/active/", views.active_journey, name="active-journey"),
     path("auth/login/", views.login_driver, name="auth-login"),
+    path("auth/register/", views.register_driver, name="auth-register"),
     path("buses/<int:bus_id>/eta/", views.get_bus_eta, name="bus-eta"),
     path("metrics/", views.metrics_summary, name="metrics-summary"),
+    path("ml/model-status/", views_ml.model_status, name="ml-model-status"),
 ]

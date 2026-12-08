@@ -2,6 +2,7 @@ import os
 import math
 import json
 import logging
+import time
 from datetime import datetime
 from typing import Dict, Any, Optional
 from django.utils import timezone
@@ -19,6 +20,23 @@ _V5_SCALER = None
 _V5_STOPS = None
 _V5_LOADED = False
 _V5_PREDICTORS: Dict[int, Any] = {}
+
+# Latest LSTM result per bus, computed once per /eta request by
+# prime_v5_predictor() and reused for every stop in that response.
+_V5_PRIMED: Dict[int, Dict[str, Any]] = {}
+V5_PRIMED_MAX_AGE_SEC = 10.0
+
+# The V5 LSTM predicts the ETA to the NEXT stop only. ETAs to stops further
+# along are that prediction plus the scheduled running time of the road
+# between the next stop and the target (real trips: ~45 km in 100-113 min).
+V5_SEGMENT_CRUISE_KMH = 28.0
+V5_DWELL_MIN_PER_STOP = 0.25
+# 13-step sequence over 60 s, each step also looks back 60 s -> needs ~120 s.
+V5_HISTORY_WINDOW_SEC = 150
+_V5_ACTIVE_VERSION: Optional[str] = None
+_V5_ACTIVE_MTIME: Optional[float] = None
+_V5_LAST_CHECK = 0.0
+_V5_CHECK_INTERVAL_SEC = 60.0
 
 # Hardcoded reference bus stops for Thaliparamba <-> Cherupuzha route
 ROUTE_STOPS = [
@@ -153,9 +171,29 @@ def _load_model():
     _MODEL_LOADED = True
     return _MODEL, _METADATA
 
+def _v5_registry():
+    """Model registry written by the weekly retraining job (api/ml_pipeline)."""
+    from api.ml_pipeline.registry import ModelRegistry
+    return ModelRegistry()
+
+
+def _load_v5_files(model_path, scaler_path):
+    import joblib
+    import tensorflow as tf
+    model = tf.keras.models.load_model(model_path)
+    scaler = joblib.load(scaler_path)
+    return model, scaler
+
+
 def _load_v5_lstm_model():
-    """Load Akash's V5 Keras LSTM Model & Scaler."""
-    global _V5_MODEL, _V5_SCALER, _V5_STOPS, _V5_LOADED
+    """Load the active V5 Keras LSTM model & scaler.
+
+    The active model is chosen by the weekly retraining job
+    (ml_models/registry/active.json). If there is no retrained model yet, or
+    it can't be loaded, the original eta_lstm_v5.keras is used, exactly as
+    before.
+    """
+    global _V5_MODEL, _V5_SCALER, _V5_STOPS, _V5_LOADED, _V5_ACTIVE_VERSION, _V5_ACTIVE_MTIME
     if _V5_LOADED:
         return _V5_MODEL, _V5_SCALER, _V5_STOPS
 
@@ -165,16 +203,32 @@ def _load_v5_lstm_model():
     v5_stops_path = os.path.join(ml_dir, "bus_stops.csv")
 
     try:
-        import joblib
         import pandas as pd
-        import tensorflow as tf
 
-        if os.path.exists(v5_model_path) and os.path.exists(v5_scaler_path):
-            _V5_MODEL = tf.keras.models.load_model(v5_model_path)
-            _V5_SCALER = joblib.load(v5_scaler_path)
+        active = None
+        try:
+            registry = _v5_registry()
+            _V5_ACTIVE_MTIME = registry.active_mtime()
+            active = registry.get_active()
+        except Exception as e:
+            logger.error(f"Model registry unavailable, using base V5 model: {e}")
+
+        if active is not None and not active.get("fallback"):
+            try:
+                _V5_MODEL, _V5_SCALER = _load_v5_files(active["model_path"], active["scaler_path"])
+                _V5_ACTIVE_VERSION = active["version"]
+            except Exception as e:
+                logger.error(f"Failed to load retrained model {active.get('version')}, using base V5: {e}")
+                _V5_MODEL = None
+
+        if _V5_MODEL is None and os.path.exists(v5_model_path) and os.path.exists(v5_scaler_path):
+            _V5_MODEL, _V5_SCALER = _load_v5_files(v5_model_path, v5_scaler_path)
+            _V5_ACTIVE_VERSION = "v5-base"
+
+        if _V5_MODEL is not None:
             if os.path.exists(v5_stops_path):
                 _V5_STOPS = pd.read_csv(v5_stops_path)
-            logger.info("TrackWay V5 Akash Keras LSTM Model successfully loaded!")
+            logger.info(f"TrackWay V5 Keras LSTM model loaded (version {_V5_ACTIVE_VERSION})")
         else:
             logger.warning("V5 Keras LSTM model files not found in ml_models")
     except Exception as e:
@@ -183,6 +237,41 @@ def _load_v5_lstm_model():
 
     _V5_LOADED = True
     return _V5_MODEL, _V5_SCALER, _V5_STOPS
+
+
+def _maybe_hot_swap_v5_model():
+    """
+    Checks (at most once a minute) whether the weekly retraining job has
+    promoted a new model. If so, loads it and swaps it into the running
+    predictors in place, with no restart and no loss of their 60 s GPS
+    history. If the new model fails to load, the current one keeps serving.
+    """
+    global _V5_MODEL, _V5_SCALER, _V5_ACTIVE_VERSION, _V5_ACTIVE_MTIME, _V5_LAST_CHECK
+    now = time.monotonic()
+    if not _V5_LOADED or now - _V5_LAST_CHECK < _V5_CHECK_INTERVAL_SEC:
+        return
+    _V5_LAST_CHECK = now
+    try:
+        registry = _v5_registry()
+        mtime = registry.active_mtime()
+        if mtime == _V5_ACTIVE_MTIME:
+            return
+        active = registry.get_active()
+        _V5_ACTIVE_MTIME = mtime
+        if active["version"] == _V5_ACTIVE_VERSION:
+            return
+        model, scaler = _load_v5_files(active["model_path"], active["scaler_path"])
+        _V5_MODEL, _V5_SCALER, _V5_ACTIVE_VERSION = model, scaler, active["version"]
+        for predictor in _V5_PREDICTORS.values():
+            predictor.model = model
+            predictor.scaler = scaler
+        logger.info(f"Hot-swapped ETA model to version {active['version']}")
+    except Exception as e:
+        logger.error(f"ETA model hot-swap skipped, keeping {_V5_ACTIVE_VERSION}: {e}")
+
+
+def get_active_model_version() -> Optional[str]:
+    return _V5_ACTIVE_VERSION
 
 def get_v5_predictor(bus_id: int = 1, direction: str = "forward"):
     """
@@ -195,6 +284,8 @@ def get_v5_predictor(bus_id: int = 1, direction: str = "forward"):
     """
     global _V5_PREDICTORS
     model, scaler, stops = _load_v5_lstm_model()
+    _maybe_hot_swap_v5_model()
+    model, scaler = _V5_MODEL, _V5_SCALER
     if model is None or scaler is None or stops is None:
         return None
 
@@ -220,11 +311,100 @@ def get_v5_predictor(bus_id: int = 1, direction: str = "forward"):
 
     return _V5_PREDICTORS[bus_id]
 
+def _segment_minutes(from_stop: int, to_stop: int) -> float:
+    """Scheduled running time along the road between two stops (minutes)."""
+    road_cum_map = _load_stop_road_distances()
+    a = road_cum_map.get(from_stop, (from_stop - 1) * 1.2)
+    b = road_cum_map.get(to_stop, (to_stop - 1) * 1.2)
+    km = abs(b - a)
+    return (km / V5_SEGMENT_CRUISE_KMH) * 60.0 + abs(to_stop - from_stop) * V5_DWELL_MIN_PER_STOP
+
+
+def prime_v5_predictor(bus_id: int, direction_flag: int, next_stop_order: int,
+                       history_logs) -> Dict[str, Any]:
+    """Run the V5 LSTM once for this bus from its stored GPS logs.
+
+    The 60 s feature window is rebuilt from the journey's GPS logs every
+    time, so the prediction doesn't depend on which gunicorn worker served
+    earlier polls, and the next stop is the one the journey engine shows
+    (so the LSTM never gets stuck on a stop the bus didn't pass within 100 m).
+    """
+    direction = "return" if direction_flag == 1 else "forward"
+    entry = {
+        "ts": time.time(),
+        "direction": direction,
+        "next_stop": int(next_stop_order),
+        "eta_min": None,
+        "status": "no_model",
+    }
+    _V5_PRIMED[bus_id] = entry
+    try:
+        predictor = get_v5_predictor(bus_id=bus_id, direction=direction)
+        if predictor is None or not history_logs:
+            return entry
+        rows = []
+        for log in history_logs:
+            t = getattr(log, "timestamp", None) or getattr(log, "captured_at", None)
+            if t is None:
+                continue
+            acc = getattr(log, "accuracy", None)
+            rows.append({
+                "time": t,
+                "latitude": float(log.latitude),
+                "longitude": float(log.longitude),
+                "speed_mps": max(0.0, float(log.speed or 0.0) / 3.6),
+                "accuracy_m": float(acc) if acc is not None else 3.0,
+            })
+        predictor.load_history(rows)
+        res = predictor.predict_latest(next_stop_number=next_stop_order)
+        entry["status"] = res.get("status", "unknown")
+        if res.get("status") == "prediction":
+            entry["eta_min"] = float(res["eta_minutes"])
+    except Exception as e:
+        logger.error(f"V5 LSTM priming error: {e}")
+    return entry
+
+
+def _v5_next_stop_eta(bus_id: int, direction: str, next_stop_order: Optional[int],
+                      current_lat: float, current_lng: float, current_speed_kmh: float):
+    """(anchor_stop, minutes) from the V5 LSTM, or (None, None)."""
+    if next_stop_order is not None:
+        entry = _V5_PRIMED.get(bus_id)
+        if (
+            entry is not None
+            and entry["direction"] == direction
+            and entry["next_stop"] == int(next_stop_order)
+            and time.time() - entry["ts"] <= V5_PRIMED_MAX_AGE_SEC
+        ):
+            return int(next_stop_order), entry["eta_min"]
+
+    # Not primed (e.g. called outside /eta): live update from this call.
+    predictor = get_v5_predictor(bus_id=bus_id, direction=direction)
+    if predictor is None:
+        return None, None
+    res = predictor.update(
+        timestamp=timezone.now().isoformat(),
+        latitude=current_lat,
+        longitude=current_lng,
+        speed_mps=max(0.0, current_speed_kmh / 3.6),
+        accuracy_m=3.0,
+        next_stop_number=next_stop_order,
+    )
+    if res.get("status") == "prediction" and "eta_minutes" in res:
+        return int(res["next_stop_number"]), float(res["eta_minutes"])
+    return None, None
+
+
 def predict_eta_with_ml(current_lat: float, current_lng: float, current_speed_kmh: float,
                        target_lat: float, target_lng: float, target_stop_order: Optional[int] = None,
-                       direction_flag: Optional[int] = None, bus_id: int = 1) -> tuple[Optional[float], str]:
+                       direction_flag: Optional[int] = None, bus_id: int = 1,
+                       next_stop_order: Optional[int] = None) -> tuple[Optional[float], str]:
     """
     Predict ETA using V5 Keras LSTM Deep Learning Model with ExtraTrees fallback.
+
+    The LSTM predicts the time to the bus's next stop. For a stop further
+    along, the scheduled running time from the next stop to the target is
+    added. next_stop_order: the next stop as shown by the journey engine.
     """
     raw_eta = None
     engine_name = "Physics Road Geometry Fallback"
@@ -232,19 +412,17 @@ def predict_eta_with_ml(current_lat: float, current_lng: float, current_speed_km
     # 1. Primary: Akash's V5 Keras LSTM Model
     try:
         resolved_direction = "return" if direction_flag == 1 else "forward"
-        predictor = get_v5_predictor(bus_id=bus_id, direction=resolved_direction)
-        if predictor is not None:
-            now_iso = timezone.now().isoformat()
-            speed_mps = max(0.0, current_speed_kmh / 3.6)
-            res = predictor.update(
-                timestamp=now_iso,
-                latitude=current_lat,
-                longitude=current_lng,
-                speed_mps=speed_mps,
-                accuracy_m=3.0
-            )
-            if res.get("status") == "prediction" and "eta_minutes" in res:
-                raw_eta = float(res["eta_minutes"])
+        anchor, lstm_min = _v5_next_stop_eta(
+            bus_id, resolved_direction, next_stop_order,
+            current_lat, current_lng, current_speed_kmh,
+        )
+        if anchor is not None and lstm_min is not None:
+            target = target_stop_order if target_stop_order is not None else anchor
+            ahead = (target >= anchor) if resolved_direction == "forward" else (target <= anchor)
+            if ahead:
+                raw_eta = float(lstm_min)
+                if target != anchor:
+                    raw_eta += _segment_minutes(anchor, target)
                 engine_name = "V5 Akash Keras LSTM Model"
     except Exception as e:
         logger.error(f"V5 LSTM Inference Error: {e}")

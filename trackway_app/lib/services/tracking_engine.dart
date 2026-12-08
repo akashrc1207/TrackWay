@@ -29,6 +29,9 @@ class TrackingEngine {
   final ValueNotifier<bool> isLoadingNotifier = ValueNotifier<bool>(true);
   final ValueNotifier<String?> errorMessageNotifier = ValueNotifier<String?>(null);
 
+  /// Smoothed bus speed for display (km/h). Drops to 0 when the signal is stale/lost.
+  final ValueNotifier<double> speedKmhNotifier = ValueNotifier<double>(0.0);
+
   // Position Queue & Animation state
   final List<LatLng> _positionQueue = [];
   LatLng? _oldPos;
@@ -39,8 +42,45 @@ class TrackingEngine {
   int? _currentJourneyId;
   String? _establishedDirection;
 
+  /// Full route polyline in ORIGINAL road order (index 0 = Thaliparamba,
+  /// last = Cherupuzha), rebuilt from travelled/remaining for either direction.
+  List<LatLng> _routeOrdered = [];
+
+  /// 0 = Thaliparamba -> Cherupuzha, 1 = Cherupuzha -> Thaliparamba, null = unknown.
+  int? _directionFlag;
+
+  /// Index on [_routeOrdered] of the last marker target (for local, forward-only matching).
+  int? _lastRouteIdx;
+
+  // Speed smoothing state
+  double _smoothedSpeed = 0.0;
+  LatLng? _lastSpeedPos;
+  DateTime? _lastSpeedTs;
+
+  static const LatLng _thaliparambaTerminal = LatLng(12.0369964, 75.3600476);
+  static const LatLng _cherupuzhaTerminal = LatLng(12.2744919, 75.3636561);
+
   int _gpsReqSequence = 0;
   int _etaReqSequence = 0;
+
+  /// Consecutive polls in which the server EXPLICITLY said "no active journey".
+  /// The journey is only cleared after [_inactiveConfirmations] in a row, so a
+  /// single odd response can never wipe the map. A weak/lost GPS signal is NOT
+  /// "inactive": the bus keeps its last position, route and ETAs on screen.
+  int _inactiveStreak = 0;
+  static const int _inactiveConfirmations = 2;
+
+  /// Backward moves larger than the jitter tolerance are only accepted once
+  /// they have been seen on this many consecutive polls (a real reversal),
+  /// so one bad fix can't pull the marker back down the road.
+  int _backwardStreak = 0;
+  DateTime? _backwardSince;
+  static const int _backwardConfirmations = 5;
+  static const Duration _backwardMinDuration = Duration(seconds: 12);
+
+  /// A server-snapped point further than this from the raw GPS fix is treated
+  /// as a stale road match and replaced by a local match of the raw fix.
+  static const double _maxSnapGapMeters = 200.0;
 
   DateTime? _lastAcceptedGpsTimestamp;
   DateTime? _prevGpsTimestamp;
@@ -93,6 +133,15 @@ class TrackingEngine {
     _targetBearing = 0.0;
     _currentJourneyId = null;
     _establishedDirection = null;
+    _routeOrdered = [];
+    _directionFlag = null;
+    _lastRouteIdx = null;
+    _backwardStreak = 0;
+    _backwardSince = null;
+    _smoothedSpeed = 0.0;
+    _lastSpeedPos = null;
+    _lastSpeedTs = null;
+    speedKmhNotifier.value = 0.0;
     _lastAcceptedGpsTimestamp = null;
     _prevGpsTimestamp = null;
     _lastSuccessTime = null;
@@ -189,24 +238,31 @@ class TrackingEngine {
               ? DateTime.now().difference(_lastSuccessTime!).inSeconds
               : 30;
           signalStatusNotifier.value = elapsedSec > 60 ? "offline" : "stale";
+          _setSpeedStale();
         }
         return;
       }
 
-      if (!gps.activeJourney || gps.status.toLowerCase() == "inactive") {
-        // Backend EXPLICITLY confirmed active_journey == false or status == inactive
-        debugPrint("[ACTIVE_STATE_DEBUG] pollGpsUpdate Bus #$busId => Server confirmed INACTIVE. Clearing state.");
-        clearJourneyState();
-        await PassengerLocalCacheService.clearState(busId);
-        signalStatusNotifier.value = "inactive";
-        activeJourneyNotifier.value = false;
-        journeyIdNotifier.value = null;
+      if (!gps.activeJourney) {
+        // Backend EXPLICITLY confirmed active_journey == false (driver ended the trip).
+        await _onServerSaysInactive("pollGpsUpdate");
         return;
       }
 
+      _inactiveStreak = 0;
       _lastSuccessTime = DateTime.now();
 
+      if (gps.directionFlag != null) {
+        _directionFlag ??= gps.directionFlag;
+      }
+
       if (gps.journeyId != null) {
+        if (_currentJourneyId != null && gps.journeyId! > _currentJourneyId!) {
+          // A NEW journey started (e.g. the return trip) — forget the old direction/route.
+          _establishedDirection = null;
+          _directionFlag = gps.directionFlag;
+          _lastRouteIdx = null;
+        }
         if (_currentJourneyId == null || gps.journeyId! >= _currentJourneyId!) {
           _currentJourneyId = gps.journeyId;
           journeyIdNotifier.value = gps.journeyId;
@@ -224,13 +280,31 @@ class TrackingEngine {
       // REQUIREMENT 4: Zero Coordinates Guard & Route Start Position Fallback
       final rawLat = gps.latitude;
       final rawLng = gps.longitude;
-      final displayLat = gps.snappedLatitude ?? gps.latitude;
-      final displayLng = gps.snappedLongitude ?? gps.longitude;
+      double displayLat = gps.snappedLatitude ?? gps.latitude;
+      double displayLng = gps.snappedLongitude ?? gps.longitude;
+
+      // Guard against a stale server-side road match (2026-10-02: one server
+      // worker kept snapping Nayana to Chenayannur while the phone's GPS was
+      // kilometres ahead). If the snapped point is far from the raw fix, trust
+      // the raw fix and match it to the route locally instead.
+      if (gps.snappedLatitude != null &&
+          gps.snappedLongitude != null &&
+          (rawLat != 0.0 || rawLng != 0.0)) {
+        const guardCalc = Distance();
+        final snapGap = guardCalc.distance(LatLng(rawLat, rawLng), LatLng(displayLat, displayLng));
+        if (snapGap > _maxSnapGapMeters) {
+          final local = _localRoadMatch(LatLng(rawLat, rawLng));
+          debugPrint("[SNAP_GUARD] Bus #$busId server snap is ${snapGap.toStringAsFixed(0)} m from raw GPS -> using local road match");
+          displayLat = local.latitude;
+          displayLng = local.longitude;
+        }
+      }
 
       if ((rawLat == 0.0 && rawLng == 0.0) || (displayLat == 0.0 && displayLng == 0.0)) {
         debugPrint("[ACTIVE_STATE_DEBUG] Bus #$busId has active journey but no valid GPS coordinates yet (recent_logs empty). Preserving default route start position.");
-        if (_targetPos == null) {
-          const fallbackPos = LatLng(12.0369964, 75.3600476);
+        if (_targetPos == null && _directionFlag != null) {
+          // Waiting at the START terminal of THIS journey's direction.
+          final fallbackPos = _directionFlag == 1 ? _cherupuzhaTerminal : _thaliparambaTerminal;
           _oldPos = fallbackPos;
           _targetPos = fallbackPos;
           _animPath = [fallbackPos];
@@ -263,6 +337,7 @@ class TrackingEngine {
 
       final newPos = LatLng(displayLat, displayLng);
 
+      _updateDisplaySpeed(gps, newPos, newGpsTimestamp);
       final double speedKmh = gps.speed;
       const distanceCalc = Distance();
       final double distFromCurrent = _targetPos != null ? distanceCalc.distance(_targetPos!, newPos) : 0.0;
@@ -271,6 +346,28 @@ class TrackingEngine {
       if (speedKmh < 1.5 && distFromCurrent < 1.5 && _targetPos != null) {
         debugPrint("[STATIONARY_FILTER] Bus speed $speedKmh km/h, dist $distFromCurrent m < 1.5m -> preserving current position.");
         return;
+      }
+
+      // Forward-only: ignore backward GPS jitter (marker must not twitch back).
+      // Small backward moves (<= 40 m) are always ignored; larger ones only
+      // count once they persist for several polls (a genuine reversal).
+      if (_targetPos != null) {
+        final back = _backwardDistance(_targetPos!, newPos);
+        if (back != null) {
+          if (back <= 40.0) {
+            debugPrint("[BACKWARD_FILTER] Ignoring small backward move (${back.toStringAsFixed(0)} m) for Bus #$busId");
+            return;
+          }
+          _backwardStreak++;
+          _backwardSince ??= DateTime.now();
+          final heldFor = DateTime.now().difference(_backwardSince!);
+          if (_backwardStreak < _backwardConfirmations || heldFor < _backwardMinDuration) {
+            debugPrint("[BACKWARD_FILTER] Holding marker: backward ${back.toStringAsFixed(0)} m (seen $_backwardStreak/$_backwardConfirmations, ${heldFor.inSeconds}s)");
+            return;
+          }
+        }
+        _backwardStreak = 0;
+        _backwardSince = null;
       }
 
       debugPrint(
@@ -290,7 +387,8 @@ class TrackingEngine {
         _targetPos = newPos;
         _animPath = [newPos];
         animatedPosNotifier.value = newPos;
-        double initBearing = gps.heading ?? gps.bearing;
+        _lastRouteIdx = _nearestRouteIndex(newPos);
+        double initBearing = _roadBearingAtRouteIdx(_lastRouteIdx) ?? gps.roadBearing ?? gps.heading ?? gps.bearing;
         if (initBearing != 0.0) {
           _oldBearing = initBearing;
           _targetBearing = initBearing;
@@ -306,8 +404,12 @@ class TrackingEngine {
         _animPath = _extractPolylineSubPath(_oldPos!, _targetPos!);
 
         _oldBearing = bearingNotifier.value;
-        // PHASE 9 & 10 — Hardware Heading Preference & Smooth Angle Lerp
-        if (speedKmh < 1.5) {
+        // Marker arrow = direction of the ROAD at the bus position (in travel direction).
+        // Raw phone heading is only a last resort (it is noisy / stale at low speed).
+        final double? roadBearing = _roadBearingAtRouteIdx(_lastRouteIdx) ?? gps.roadBearing;
+        if (roadBearing != null) {
+          _targetBearing = roadBearing;
+        } else if (speedKmh < 1.5) {
           _targetBearing = _oldBearing;
         } else if (gps.heading != null && gps.heading! != 0.0) {
           _targetBearing = gps.heading!;
@@ -334,48 +436,177 @@ class TrackingEngine {
     }
   }
 
-  /// PHASE 6 — Extracts the sub-polyline points between [start] and [target] from route polylines.
-  List<LatLng> _extractPolylineSubPath(LatLng start, LatLng target) {
-    final fullRoute = [
-      ...travelledPolylineNotifier.value,
-      ...remainingPolylineNotifier.value,
-    ];
+  /// Nearest index on the ordered route. Searches locally around the last known
+  /// index first (fast, and can't latch onto a far-away part of the road).
+  int? _nearestRouteIndex(LatLng pt, {int? around, int window = 150}) {
+    final route = _routeOrdered;
+    if (route.isEmpty) return null;
+    const distanceCalc = Distance();
+    int lo = 0, hi = route.length - 1;
+    if (around != null) {
+      lo = (around - window).clamp(0, route.length - 1).toInt();
+      hi = (around + window).clamp(0, route.length - 1).toInt();
+    }
+    int best = lo;
+    double bestD = double.infinity;
+    for (int i = lo; i <= hi; i++) {
+      final d = distanceCalc.distance(pt, route[i]);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    if (around != null && bestD > 60.0) {
+      // Out of the local window (signal gap) — fall back to a full search.
+      return _nearestRouteIndex(pt);
+    }
+    return best;
+  }
 
-    if (fullRoute.length < 2) {
+  /// Raw GPS matched to the nearest point of the ordered route (or the raw
+  /// point itself when the route isn't loaded or the fix is off the road).
+  LatLng _localRoadMatch(LatLng raw) {
+    final route = _routeOrdered;
+    if (route.length < 2) return raw;
+    final idx = _nearestRouteIndex(raw);
+    if (idx == null) return raw;
+    const distanceCalc = Distance();
+    return distanceCalc.distance(raw, route[idx]) <= 150.0 ? route[idx] : raw;
+  }
+
+  /// Road bearing at [idx] looking a few points ahead in the direction of travel.
+  double? _roadBearingAtRouteIdx(int? idx) {
+    final route = _routeOrdered;
+    if (idx == null || route.length < 2 || _directionFlag == null) return null;
+    final n = route.length;
+    final i = idx.clamp(0, n - 1).toInt();
+    int a, b;
+    if (_directionFlag == 1) {
+      a = i;
+      b = (i - 3).clamp(0, n - 1).toInt();
+      if (a == b) {
+        a = (i + 1).clamp(0, n - 1).toInt();
+        b = i;
+      }
+    } else {
+      a = i;
+      b = (i + 3).clamp(0, n - 1).toInt();
+      if (a == b) {
+        a = (i - 1).clamp(0, n - 1).toInt();
+        b = i;
+      }
+    }
+    if (a == b) return null;
+    return BearingCalculator.calculateBearing(route[a], route[b]);
+  }
+
+  /// PHASE 6 — Road-following animation path from [start] to [target].
+  /// Uses the route in its ORIGINAL order (works for both directions) and only
+  /// moves FORWARD along the journey direction; small backward GPS jitter is ignored.
+  List<LatLng> _extractPolylineSubPath(LatLng start, LatLng target) {
+    final route = _routeOrdered;
+    if (route.length < 2) {
       return [start, target];
     }
 
+    final startIdx = _nearestRouteIndex(start, around: _lastRouteIdx) ?? 0;
+    final targetIdx = _nearestRouteIndex(target, around: startIdx) ?? startIdx;
+    _lastRouteIdx = targetIdx;
+
+    final List<LatLng> subPath = [start];
+    if (startIdx < targetIdx) {
+      for (int i = startIdx + 1; i <= targetIdx; i++) {
+        subPath.add(route[i]);
+      }
+    } else if (startIdx > targetIdx) {
+      for (int i = startIdx - 1; i >= targetIdx; i--) {
+        subPath.add(route[i]);
+      }
+    }
+    subPath.add(target);
+
+    // Safety net: never animate along a path wildly longer than the real move.
     const distanceCalc = Distance();
-    int findNearestIndex(LatLng pt) {
-      int minIdx = 0;
-      double minD = double.infinity;
-      for (int i = 0; i < fullRoute.length; i++) {
-        final d = distanceCalc.distance(pt, fullRoute[i]);
-        if (d < minD) {
-          minD = d;
-          minIdx = i;
+    double pathLen = 0.0;
+    for (int i = 0; i < subPath.length - 1; i++) {
+      pathLen += distanceCalc.distance(subPath[i], subPath[i + 1]);
+    }
+    final direct = distanceCalc.distance(start, target);
+    if (pathLen > direct * 3 + 300.0) {
+      debugPrint("[ANIM_PATH] path ${pathLen.toStringAsFixed(0)}m vs direct ${direct.toStringAsFixed(0)}m -> using direct move");
+      return [start, target];
+    }
+    return subPath;
+  }
+
+  /// Straight-line distance (m) when [target] is BEHIND [current] along the
+  /// journey direction, otherwise null.
+  double? _backwardDistance(LatLng current, LatLng target) {
+    if (_routeOrdered.length < 2 || _directionFlag == null) return null;
+    final ci = _nearestRouteIndex(current, around: _lastRouteIdx);
+    final ti = _nearestRouteIndex(target, around: ci);
+    if (ci == null || ti == null) return null;
+    final backwards = _directionFlag == 1 ? ti > ci : ti < ci;
+    if (!backwards) return null;
+    const distanceCalc = Distance();
+    return distanceCalc.distance(current, target);
+  }
+
+  /// The server explicitly reported no active journey. Clear only after it
+  /// has said so on consecutive polls.
+  Future<void> _onServerSaysInactive(String source) async {
+    _inactiveStreak++;
+    if (activeJourneyNotifier.value && _inactiveStreak < _inactiveConfirmations) {
+      debugPrint("[ACTIVE_STATE_DEBUG] $source Bus #$busId => server says inactive ($_inactiveStreak/$_inactiveConfirmations), waiting for confirmation.");
+      return;
+    }
+    debugPrint("[ACTIVE_STATE_DEBUG] $source Bus #$busId => Server confirmed INACTIVE. Clearing journey state.");
+    clearJourneyState();
+    await PassengerLocalCacheService.clearState(busId);
+    signalStatusNotifier.value = "inactive";
+    activeJourneyNotifier.value = false;
+    journeyIdNotifier.value = null;
+  }
+
+  void _updateDisplaySpeed(GpsLocation gps, LatLng pos, DateTime? ts) {
+    final sig = (gps.status.isNotEmpty ? gps.status : gps.signalStatus).toLowerCase();
+    if (sig == "stale" || sig == "lost" || sig == "offline" || sig == "inactive") {
+      _setSpeedStale();
+      return;
+    }
+
+    double speed = gps.speed.isFinite && gps.speed > 0 ? gps.speed : 0.0;
+
+    // Many phones report 0 m/s when the Doppler speed is unavailable. If the bus
+    // clearly moved between two fixes, use distance / time instead.
+    if (_lastSpeedPos != null && _lastSpeedTs != null && ts != null) {
+      final dt = ts.difference(_lastSpeedTs!).inMilliseconds / 1000.0;
+      if (dt >= 1.0 && dt <= 30.0) {
+        const distanceCalc = Distance();
+        final implied = distanceCalc.distance(_lastSpeedPos!, pos) / dt * 3.6;
+        if (speed < 1.0 && implied >= 5.0 && implied <= AppConfig.maxSpeedKmh) {
+          speed = implied;
         }
       }
-      return minIdx;
+    }
+    if (ts != null) {
+      _lastSpeedPos = pos;
+      _lastSpeedTs = ts;
     }
 
-    final startIdx = findNearestIndex(start);
-    final targetIdx = findNearestIndex(target);
+    if (speed > AppConfig.maxSpeedKmh) speed = _smoothedSpeed;
 
-    List<LatLng> subPath = [start];
+    // Exponential smoothing so the number doesn't jump around every poll.
+    _smoothedSpeed = _smoothedSpeed == 0.0 ? speed : (_smoothedSpeed * 0.6 + speed * 0.4);
+    if (_smoothedSpeed < 2.0) _smoothedSpeed = 0.0; // stopped / GPS noise
+    speedKmhNotifier.value = double.parse(_smoothedSpeed.toStringAsFixed(0));
+  }
 
-    if (startIdx <= targetIdx) {
-      for (int i = startIdx; i <= targetIdx; i++) {
-        subPath.add(fullRoute[i]);
-      }
-    } else {
-      for (int i = startIdx; i >= targetIdx; i--) {
-        subPath.add(fullRoute[i]);
-      }
-    }
-
-    subPath.add(target);
-    return subPath;
+  void _setSpeedStale() {
+    _smoothedSpeed = 0.0;
+    _lastSpeedPos = null;
+    _lastSpeedTs = null;
+    speedKmhNotifier.value = 0.0;
   }
 
   /// PHASE 6 — Calculates position along a multi-point polyline path at progress [t] (0.0 to 1.0).
@@ -433,6 +664,7 @@ class TrackingEngine {
               ? DateTime.now().difference(_lastSuccessTime!).inSeconds
               : 30;
           signalStatusNotifier.value = elapsedSec > 60 ? "offline" : "stale";
+          _setSpeedStale();
         }
         return;
       }
@@ -453,34 +685,40 @@ class TrackingEngine {
         isActive = rawActive == 1;
       } else {
         final stops = eta["stops_eta"] as List?;
-        if (statusStr.toLowerCase() == "inactive" || sigStatusStr.toLowerCase() == "lost" || sigStatusStr.toLowerCase() == "inactive") {
+        if (statusStr.toLowerCase() == "inactive" || sigStatusStr.toLowerCase() == "inactive") {
           isActive = false;
-        } else if (respJourneyId != null && sigStatusStr.toLowerCase() == "live") {
+        } else if (respJourneyId != null) {
           isActive = true;
-        } else if (stops != null && stops.isNotEmpty && sigStatusStr.toLowerCase() == "live") {
+        } else if (stops != null && stops.isNotEmpty) {
           isActive = true;
         } else {
           isActive = false;
         }
       }
 
-      if (sigStatusStr.toLowerCase() == "lost" || sigStatusStr.toLowerCase() == "inactive" || statusStr.toLowerCase() == "inactive") {
-        isActive = false;
+      // NOTE: signal_status "lost" only means the driver's phone hasn't sent a
+      // fix for a while (tunnel, no network, phone asleep). The trip is still
+      // running, so it must NOT be treated as inactive. Only an explicit
+      // active_journey == false (or status "inactive" without a journey) ends it.
+      if (rawActive == null && respJourneyId != null && sigStatusStr.toLowerCase() != "inactive") {
+        isActive = true;
       }
 
       if (!isActive) {
-        debugPrint("[ACTIVE_STATE_DEBUG] pollEtaUpdate Bus #$busId => Server confirmed INACTIVE. Clearing journey state.");
-        clearJourneyState();
-        await PassengerLocalCacheService.clearState(busId);
-        signalStatusNotifier.value = "inactive";
-        activeJourneyNotifier.value = false;
-        journeyIdNotifier.value = null;
+        await _onServerSaysInactive("pollEtaUpdate");
         return;
       }
 
+      _inactiveStreak = 0;
       _lastSuccessTime = DateTime.now();
 
       if (respJourneyId != null) {
+        if (_currentJourneyId != null && respJourneyId > _currentJourneyId!) {
+          // New journey (e.g. return trip) — its direction is allowed to differ.
+          _establishedDirection = null;
+          _directionFlag = null;
+          _lastRouteIdx = null;
+        }
         if (_currentJourneyId == null || respJourneyId >= _currentJourneyId!) {
           _currentJourneyId = respJourneyId;
           journeyIdNotifier.value = respJourneyId;
@@ -499,6 +737,7 @@ class TrackingEngine {
           debugPrint("[DIRECTION_GUARD] Established journey direction: $_establishedDirection for journey $_currentJourneyId");
         } else if (_establishedDirection != respDir) {
           debugPrint("[DIRECTION_GUARD] journey=$_currentJourneyId expected=$_establishedDirection received=$respDir action=REJECT_MISMATCH");
+          return; // Do NOT let a wrong-direction payload switch the route on screen.
         }
       }
 
@@ -509,6 +748,8 @@ class TrackingEngine {
       etaDataNotifier.value = eta;
       if (eta["signal_status"] != null) {
         signalStatusNotifier.value = eta["signal_status"] as String;
+        final sig = (eta["signal_status"] as String).toLowerCase();
+        if (sig == "stale" || sig == "lost" || sig == "offline") _setSpeedStale();
       }
       _updatePolylineFromState(eta);
 
@@ -545,10 +786,42 @@ class TrackingEngine {
     travelledPolylineNotifier.value = travelled;
     remainingPolylineNotifier.value = remaining;
 
+    // Journey direction from the backend (locked per journey).
+    final dynamic dFlag = state["direction_flag"];
+    final String? dStr = state["direction"]?.toString();
+    if (dFlag is num) {
+      _directionFlag = dFlag.toInt();
+    } else if (dStr == "REVERSE") {
+      _directionFlag = 1;
+    } else if (dStr == "FORWARD") {
+      _directionFlag = 0;
+    }
+
+    // Rebuild the route in ORIGINAL road order (Thaliparamba -> Cherupuzha).
+    // Forward leg:  travelled = poly[0..seg],  remaining = poly[seg..end]
+    // Reverse leg:  travelled = poly[seg..end], remaining = poly[0..seg]
+    List<LatLng> ordered;
+    if (_directionFlag == 1) {
+      ordered = [...remaining, ...travelled.skip(remaining.isNotEmpty ? 1 : 0)];
+    } else {
+      ordered = [...travelled, ...remaining.skip(travelled.isNotEmpty ? 1 : 0)];
+    }
+    if (ordered.length >= 2) {
+      _routeOrdered = ordered;
+    }
+
     // Dynamically derive initial map waiting position from active journey route/direction
     if (_targetPos == null) {
       LatLng? dynamicPos;
-      if (remaining.isNotEmpty) {
+      final latest = state["latest_position"];
+      final lLat = (latest is Map) ? (latest["latitude"] as num?)?.toDouble() : null;
+      final lLng = (latest is Map) ? (latest["longitude"] as num?)?.toDouble() : null;
+      if (lLat != null && lLng != null && (lLat != 0.0 || lLng != 0.0)) {
+        dynamicPos = LatLng(lLat, lLng);
+      } else if (_routeOrdered.isNotEmpty && _directionFlag != null) {
+        // Start terminal of THIS journey's direction.
+        dynamicPos = _directionFlag == 1 ? _routeOrdered.last : _routeOrdered.first;
+      } else if (remaining.isNotEmpty) {
         dynamicPos = remaining.first;
       } else if (travelled.isNotEmpty) {
         dynamicPos = travelled.first;
@@ -568,6 +841,13 @@ class TrackingEngine {
         _targetPos = dynamicPos;
         _animPath = [dynamicPos];
         animatedPosNotifier.value = dynamicPos;
+        _lastRouteIdx = _nearestRouteIndex(dynamicPos);
+        final b = _roadBearingAtRouteIdx(_lastRouteIdx);
+        if (b != null) {
+          _oldBearing = b;
+          _targetBearing = b;
+          bearingNotifier.value = b;
+        }
       }
     }
   }
@@ -598,5 +878,6 @@ class TrackingEngine {
     journeyIdNotifier.dispose();
     isLoadingNotifier.dispose();
     errorMessageNotifier.dispose();
+    speedKmhNotifier.dispose();
   }
 }

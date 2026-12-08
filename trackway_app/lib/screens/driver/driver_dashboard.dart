@@ -3,10 +3,12 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../config/app_theme.dart';
 import '../../services/gps_broadcast_service.dart';
+import '../../services/location_permission_service.dart';
 import '../../utils/time_utils.dart';
 import '../home/home_screen.dart';
 import '../login/login_screen.dart';
 import 'bus_selection_screen.dart';
+import '../../services/driver_session.dart';
 
 class DriverDashboard extends StatefulWidget {
   const DriverDashboard({super.key});
@@ -15,30 +17,98 @@ class DriverDashboard extends StatefulWidget {
   State<DriverDashboard> createState() => _DriverDashboardState();
 }
 
-class _DriverDashboardState extends State<DriverDashboard> {
+class _DriverDashboardState extends State<DriverDashboard> with WidgetsBindingObserver {
   String username = "Driver";
   String busName = "";
   String busNumber = "";
   String routeName = "";
   String startTime = "";
 
+  /// "Allow all the time" location granted (needed for screen-off broadcasting).
+  bool _bgLocationAllowed = true;
+  bool _bgPromptShownThisSession = false;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     GpsBroadcastService.instance.addListener(_onServiceUpdate);
-    _loadDriverInfo();
+    _loadDriverInfo().then((_) => _checkBackgroundLocation(promptIfTripRunning: true));
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     GpsBroadcastService.instance.removeListener(_onServiceUpdate);
     super.dispose();
   }
 
-  void _onServiceUpdate() {
-    if (mounted) {
-      _loadDriverInfo();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // Coming back from the Settings page: re-check the permission.
+    if (state == AppLifecycleState.resumed) {
+      _checkBackgroundLocation();
     }
+  }
+
+  void _onServiceUpdate() {
+    // The GPS service notifies on every fix (~2 s). Just redraw; re-running
+    // init() here used to call the server's /journey/active/ every few seconds.
+    if (!mounted) return;
+    SharedPreferences.getInstance().then((prefs) {
+      if (!mounted) return;
+      setState(() {
+        busName = prefs.getString("bus_name") ?? busName;
+        busNumber = prefs.getString("bus_number") ?? busNumber;
+        routeName = prefs.getString("route_name") ?? routeName;
+        startTime = prefs.getString("journey_start_time") ?? "";
+      });
+    });
+  }
+
+  Future<void> _checkBackgroundLocation({bool promptIfTripRunning = false}) async {
+    final allowed = await hasBackgroundLocationPermission();
+    if (!mounted) return;
+    setState(() => _bgLocationAllowed = allowed);
+    if (!allowed && promptIfTripRunning && !_bgPromptShownThisSession &&
+        GpsBroadcastService.instance.isBroadcasting) {
+      await _requestBackgroundLocation();
+    }
+  }
+
+  Future<void> _requestBackgroundLocation() async {
+    _bgPromptShownThisSession = true;
+    final ok = await ensureBackgroundLocationPermission(context);
+    if (!mounted) return;
+    setState(() => _bgLocationAllowed = ok);
+  }
+
+  Widget _backgroundLocationBanner() {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      decoration: BoxDecoration(
+        color: Colors.orange.shade50,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Colors.orange.shade300),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.location_off_rounded, color: Colors.orange.shade800),
+          const SizedBox(width: 10),
+          const Expanded(
+            child: Text(
+              "Location is not set to \"Allow all the time\". Tracking may stop when the screen is off.",
+              style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: AppTheme.textPrimary),
+            ),
+          ),
+          TextButton(
+            onPressed: _requestBackgroundLocation,
+            child: const Text("Fix", style: TextStyle(fontWeight: FontWeight.bold)),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _loadDriverInfo() async {
@@ -267,6 +337,10 @@ class _DriverDashboardState extends State<DriverDashboard> {
                     backgroundColor: AppTheme.primaryEmerald,
                   ),
                 );
+                // Ask for "Allow all the time" so the broadcast survives the screen turning off.
+                if (!await hasBackgroundLocationPermission() && mounted) {
+                  await _requestBackgroundLocation();
+                }
               }
             },
             child: const Text("Confirm & Start"),
@@ -304,7 +378,7 @@ class _DriverDashboardState extends State<DriverDashboard> {
             onPressed: () async {
               await GpsBroadcastService.instance.stopBroadcast();
               final prefs = await SharedPreferences.getInstance();
-              await prefs.clear();
+              await clearDriverSession(prefs);
               if (!context.mounted) return;
               Navigator.pushAndRemoveUntil(
                 context,
@@ -435,6 +509,8 @@ class _DriverDashboardState extends State<DriverDashboard> {
               ),
 
             const SizedBox(height: 10),
+
+            if (!_bgLocationAllowed) _backgroundLocationBanner(),
 
             // Live Duty Toggle Button
             SizedBox(

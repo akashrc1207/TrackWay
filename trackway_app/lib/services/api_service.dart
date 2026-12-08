@@ -324,6 +324,45 @@ class ApiService {
     }
   }
 
+  /// Creates a new driver account. On success the login token is saved
+  /// (same as [login]) and the server's reply is returned. On failure the
+  /// map contains only "error" with a message to show the driver.
+  Future<Map<String, dynamic>> registerDriver({
+    required String username,
+    required String password,
+    required String driverCode,
+    String fullName = "",
+    String phone = "",
+  }) async {
+    try {
+      final response = await _dio.post(
+        "/api/auth/register/",
+        data: {
+          "username": username,
+          "password": password,
+          "driver_code": driverCode,
+          "full_name": fullName,
+          "phone": phone,
+        },
+      );
+      final data = Map<String, dynamic>.from(response.data as Map);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString("token", (data["token"] ?? "").toString());
+      await prefs.setString("username", (data["username"] ?? username).toString());
+      return data;
+    } on DioException catch (e) {
+      final body = e.response?.data;
+      if (body is Map && body["error"] != null) {
+        return {"error": body["error"].toString()};
+      }
+      debugPrint("Register Error: $e");
+      return {"error": "Could not reach the server. Check your internet connection."};
+    } catch (e) {
+      debugPrint("Register Error: $e");
+      return {"error": "Something went wrong. Please try again."};
+    }
+  }
+
   Future<Map<String, dynamic>?> getActiveJourney() async {
     final prefs = await SharedPreferences.getInstance();
     String? token = prefs.getString("token");

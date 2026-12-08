@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -9,6 +10,18 @@ import 'api_service.dart';
 import 'location_permission_service.dart';
 import 'offline_gps_queue_service.dart';
 
+/// Driver-side live location broadcaster.
+///
+/// 2026-10-01: the old version asked for a brand-new one-shot fix every 2 s
+/// (getCurrentPosition, 4 s time limit) from a plain Dart timer. In a moving
+/// bus the GPS often couldn't re-acquire inside 4 s, so it fell back to an old
+/// "last known" position (old timestamp), and Android paused the timer
+/// whenever the screen was off. Passengers then saw "SIGNAL WEAK"/"GPS LOST".
+///
+/// Now the GPS stays on continuously through a location STREAM that runs as an
+/// Android foreground service (ongoing "trip in progress" notification). Each
+/// fresh fix is saved to the offline queue and uploaded. A heartbeat retries
+/// uploads and restarts the stream if it ever goes quiet.
 class GpsBroadcastService extends ChangeNotifier {
   static final GpsBroadcastService _instance = GpsBroadcastService._internal();
   static GpsBroadcastService get instance => _instance;
@@ -17,12 +30,24 @@ class GpsBroadcastService extends ChangeNotifier {
 
   final ApiService _apiService = ApiService();
 
+  /// Minimum spacing between two uploaded fixes (phone clock).
+  static const Duration _minUploadSpacing = Duration(milliseconds: 1800);
+
+  /// Restart the location stream if no fix has arrived for this long.
+  static const Duration _streamStallTimeout = Duration(seconds: 20);
+
   bool _isBroadcasting = false;
   int? _activeJourneyId;
   Position? _currentPosition;
   Position? _lastValidPosition;
-  Timer? _timer;
-  bool _isSendingGps = false;
+  DateTime? _lastEnqueuedCapture;
+
+  StreamSubscription<Position>? _positionSub;
+  DateTime? _lastFixReceivedAt; // wall clock, when the stream last delivered a fix
+  DateTime? _streamStartedAt;
+  Timer? _heartbeat;
+  Future<void> _processing = Future.value();
+  int? _cachedBusId;
 
   bool get isBroadcasting => _isBroadcasting;
   int? get activeJourneyId => _activeJourneyId;
@@ -48,6 +73,7 @@ class GpsBroadcastService extends ChangeNotifier {
             _activeJourneyId = null;
             await prefs.setBool("is_broadcasting", false);
             await prefs.remove("active_journey_id");
+            await _stopLocationUpdates();
           }
         } else {
           // Network error/timeout: retain cached broadcasting session state
@@ -59,10 +85,9 @@ class GpsBroadcastService extends ChangeNotifier {
         _activeJourneyId = prefs.getInt("active_journey_id");
       }
 
-      if (_isBroadcasting && _timer == null) {
+      if (_isBroadcasting && _heartbeat == null) {
         debugPrint("Restoring active GPS broadcast session (Journey #$_activeJourneyId)...");
-        _startTimer();
-        sendGps();
+        await _startLocationUpdates();
       }
     } catch (e) {
       debugPrint("GpsBroadcastService init error: $e");
@@ -79,6 +104,7 @@ class GpsBroadcastService extends ChangeNotifier {
     debugPrint("[DEBUG_LOG] restoreActiveSession ENTERED: activeJourneyId=$activeJourneyId, busId=$busId");
     _activeJourneyId = activeJourneyId;
     _isBroadcasting = true;
+    _cachedBusId = busId;
 
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool("is_broadcasting", true);
@@ -88,127 +114,205 @@ class GpsBroadcastService extends ChangeNotifier {
     if (busNumber != null) await prefs.setString("bus_number", busNumber);
     if (routeName != null) await prefs.setString("route_name", routeName);
 
-    _startTimer();
-    sendGps();
+    await _startLocationUpdates();
     notifyListeners();
     debugPrint("[DEBUG_LOG] restoreActiveSession FINISHED");
   }
 
-  void _startTimer() {
-    _timer?.cancel();
-    _timer = Timer.periodic(const Duration(seconds: 2), (_) {
-      sendGps();
+  // ---------------------------------------------------------------------------
+  // Continuous location stream (foreground service on Android)
+  // ---------------------------------------------------------------------------
+
+  LocationSettings _streamSettings() {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      return AndroidSettings(
+        accuracy: LocationAccuracy.high,
+        distanceFilter: 0,
+        intervalDuration: const Duration(seconds: 2),
+        // Runs the stream inside geolocator's location foreground service, so
+        // Android keeps delivering fixes with the screen off / app in background.
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: "TrackWay: trip in progress",
+          notificationText: "Sharing the bus location with passengers",
+          notificationChannelName: "Live bus location",
+          enableWakeLock: true,
+          setOngoing: true,
+        ),
+      );
+    }
+    return const LocationSettings(accuracy: LocationAccuracy.high, distanceFilter: 0);
+  }
+
+  Future<void> _startLocationUpdates() async {
+    _heartbeat?.cancel();
+    _heartbeat = Timer.periodic(const Duration(seconds: 3), (_) => _onHeartbeat());
+    await _startStream();
+    // Get a first point out quickly instead of waiting for the stream.
+    unawaited(sendGps());
+  }
+
+  Future<void> _startStream() async {
+    if (!_isBroadcasting) return;
+    final permissionResult = await ensureLocationPermission();
+    if (!permissionResult.granted) {
+      debugPrint("[GPS_DEBUG] Location permission unavailable: ${permissionResult.errorMessage}. Stream not started.");
+      return;
+    }
+    await _positionSub?.cancel();
+    _streamStartedAt = DateTime.now();
+    try {
+      _positionSub = Geolocator.getPositionStream(locationSettings: _streamSettings()).listen(
+        (pos) => _enqueuePosition(pos),
+        onError: (Object e) {
+          debugPrint("[GPS_DEBUG] Location stream error: $e (heartbeat will restart it)");
+          _positionSub = null;
+        },
+        cancelOnError: true,
+      );
+      debugPrint("[GPS_DEBUG] Continuous location stream started.");
+    } catch (e) {
+      debugPrint("[GPS_DEBUG] Could not start location stream: $e");
+      _positionSub = null;
+    }
+  }
+
+  Future<void> _stopLocationUpdates() async {
+    _heartbeat?.cancel();
+    _heartbeat = null;
+    try {
+      await _positionSub?.cancel();
+    } catch (_) {}
+    _positionSub = null;
+    _lastFixReceivedAt = null;
+    _streamStartedAt = null;
+  }
+
+  void _onHeartbeat() {
+    if (!_isBroadcasting) return;
+    // Retry anything that couldn't be uploaded yet (no network, timeout...).
+    unawaited(OfflineGpsQueueService.flushQueue(_apiService));
+
+    final now = DateTime.now();
+    final lastActivity = _lastFixReceivedAt ?? _streamStartedAt;
+    final stalled = _positionSub == null ||
+        lastActivity == null ||
+        now.difference(lastActivity) > _streamStallTimeout;
+    if (stalled) {
+      debugPrint("[GPS_DEBUG] No fix from the location stream for ${_streamStallTimeout.inSeconds}s; restarting it.");
+      unawaited(_startStream());
+    }
+  }
+
+  /// Serialises processing so fixes are queued in order.
+  void _enqueuePosition(Position position) {
+    _lastFixReceivedAt = DateTime.now();
+    _processing = _processing.then((_) => _handlePosition(position)).catchError((e) {
+      debugPrint("[GPS_DEBUG] Error handling position: $e");
     });
   }
 
+  /// One-shot fix (used right after starting so the first point goes out
+  /// immediately). Never falls back to an old "last known" position: an old
+  /// fix with an old timestamp is exactly what made passengers see GPS LOST.
   Future<void> sendGps() async {
     if (!_isBroadcasting) return;
-    if (_isSendingGps) {
-      debugPrint("[GPS_DEBUG] Previous sendGps() call still in progress; skipping this tick to avoid overlapping GPS/network calls stacking up.");
-      return;
-    }
-    _isSendingGps = true;
-
     try {
       final permissionResult = await ensureLocationPermission();
-      if (!permissionResult.granted) {
-        debugPrint("[GPS_DEBUG] Location permission unavailable: ${permissionResult.errorMessage}. Skipping upload.");
-        return;
-      }
-
-      Position? position;
-      try {
-        position = await Geolocator.getCurrentPosition(
-          locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high,
-            timeLimit: Duration(seconds: 4),
-          ),
-        );
-      } catch (e) {
-        debugPrint("[GPS_DEBUG] getCurrentPosition failed ($e), falling back to last known position.");
-        try {
-          position = await Geolocator.getLastKnownPosition();
-        } catch (e2) {
-          debugPrint("[GPS_DEBUG] Geolocator last-known position check error: $e2");
-        }
-      }
-
-      if (position == null) {
-        debugPrint("[GPS_DEBUG] No real GPS position available. Skipping upload.");
-        return;
-      }
-
-      final nowTs = DateTime.now();
-      final ageSec = nowTs.difference(position.timestamp).inMilliseconds / 1000.0;
-
-      debugPrint(
-        "[GPS_DEBUG] raw lat=${position.latitude}, "
-        "lng=${position.longitude}, "
-        "accuracy=${position.accuracy.toStringAsFixed(1)}m, "
-        "speed=${position.speed.toStringAsFixed(1)}m/s, "
-        "heading=${position.heading.toStringAsFixed(1)}°, "
-        "age=${ageSec.toStringAsFixed(1)}s"
+      if (!permissionResult.granted) return;
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 10),
+        ),
       );
-
-      // 1. Accuracy Check
-      if (position.accuracy > AppConfig.maxGpsAccuracyMeters) {
-        debugPrint("[GPS_DEBUG] Rejected GPS: Low accuracy (${position.accuracy.toStringAsFixed(1)}m > ${AppConfig.maxGpsAccuracyMeters}m)");
-        return;
-      }
-
-      // 2. Jump and Implied Speed Check against last valid upload
-      if (_lastValidPosition != null) {
-        final distMeters = Geolocator.distanceBetween(
-          _lastValidPosition!.latitude,
-          _lastValidPosition!.longitude,
-          position.latitude,
-          position.longitude,
-        );
-        final dtSec = position.timestamp.difference(_lastValidPosition!.timestamp).inMilliseconds / 1000.0;
-
-        if (dtSec > 0 && dtSec <= 120.0 && distMeters <= 10000.0) {
-          final impliedSpeedKmh = (distMeters / dtSec) * 3.6;
-          debugPrint("[GPS_DEBUG] dist=${distMeters.toStringAsFixed(1)}m, dt=${dtSec.toStringAsFixed(1)}s, impliedSpeed=${impliedSpeedKmh.toStringAsFixed(1)}km/h");
-          if (impliedSpeedKmh > AppConfig.maxSpeedKmh) {
-            debugPrint("[GPS_DEBUG] Rejected GPS: Implied speed impossible (${impliedSpeedKmh.toStringAsFixed(1)} km/h > ${AppConfig.maxSpeedKmh} km/h)");
-            return;
-          }
-          if (dtSec <= 3.5 && distMeters > AppConfig.maxJumpMetersPer3Sec) {
-            debugPrint("[GPS_DEBUG] Rejected GPS: Distance jump impossible (${distMeters.toStringAsFixed(1)}m > ${AppConfig.maxJumpMetersPer3Sec}m in ${dtSec.toStringAsFixed(1)}s)");
-            return;
-          }
-        }
-      }
-
-      _lastValidPosition = position;
-      _currentPosition = position;
-      double rawSpeed = (position.speed.isNaN || position.speed.isInfinite || position.speed < 0) ? 0.0 : position.speed;
-      final speedKmh = double.parse((rawSpeed * 3.6).toStringAsFixed(1));
-
-      final prefs = await SharedPreferences.getInstance();
-      final busId = prefs.getInt("selected_bus_id") ?? 1;
-
-      // REQUIREMENT 2: Every valid GPS sample MUST first be persisted locally on DRIVER DEVICE
-      await OfflineGpsQueueService.enqueue(
-        busId: busId,
-        journeyId: _activeJourneyId,
-        latitude: position.latitude,
-        longitude: position.longitude,
-        speed: speedKmh,
-        accuracy: position.accuracy,
-        heading: position.heading,
-        capturedAt: position.timestamp,
-      );
-
-      // REQUIREMENT 3 & 13: Attempt to flush queued records to backend
-      await OfflineGpsQueueService.flushQueue(_apiService);
-
-      notifyListeners();
+      _enqueuePosition(position);
     } catch (e) {
-      debugPrint("sendGps Error in service: $e");
-    } finally {
-      _isSendingGps = false;
+      debugPrint("[GPS_DEBUG] One-shot fix unavailable ($e); waiting for the location stream.");
     }
+  }
+
+  Future<void> _handlePosition(Position position) async {
+    if (!_isBroadcasting) return;
+
+    final ageSec = DateTime.now().difference(position.timestamp).inMilliseconds / 1000.0;
+    debugPrint(
+      "[GPS_DEBUG] raw lat=${position.latitude}, "
+      "lng=${position.longitude}, "
+      "accuracy=${position.accuracy.toStringAsFixed(1)}m, "
+      "speed=${position.speed.toStringAsFixed(1)}m/s, "
+      "heading=${position.heading.toStringAsFixed(1)}°, "
+      "age=${ageSec.toStringAsFixed(1)}s"
+    );
+
+    _currentPosition = position;
+
+    // 0. Same or older than what we already sent (e.g. one-shot + stream overlap).
+    if (_lastEnqueuedCapture != null) {
+      final gap = position.timestamp.difference(_lastEnqueuedCapture!);
+      if (gap < _minUploadSpacing) {
+        return;
+      }
+    }
+
+    // 1. Accuracy Check
+    if (position.accuracy > AppConfig.maxGpsAccuracyMeters) {
+      debugPrint("[GPS_DEBUG] Rejected GPS: Low accuracy (${position.accuracy.toStringAsFixed(1)}m > ${AppConfig.maxGpsAccuracyMeters}m)");
+      notifyListeners();
+      return;
+    }
+
+    // 2. Jump and Implied Speed Check against last valid upload
+    if (_lastValidPosition != null) {
+      final distMeters = Geolocator.distanceBetween(
+        _lastValidPosition!.latitude,
+        _lastValidPosition!.longitude,
+        position.latitude,
+        position.longitude,
+      );
+      final dtSec = position.timestamp.difference(_lastValidPosition!.timestamp).inMilliseconds / 1000.0;
+
+      if (dtSec > 0 && dtSec <= 120.0 && distMeters <= 10000.0) {
+        final impliedSpeedKmh = (distMeters / dtSec) * 3.6;
+        if (impliedSpeedKmh > AppConfig.maxSpeedKmh) {
+          debugPrint("[GPS_DEBUG] Rejected GPS: Implied speed impossible (${impliedSpeedKmh.toStringAsFixed(1)} km/h > ${AppConfig.maxSpeedKmh} km/h)");
+          return;
+        }
+        if (dtSec <= 3.5 && distMeters > AppConfig.maxJumpMetersPer3Sec) {
+          debugPrint("[GPS_DEBUG] Rejected GPS: Distance jump impossible (${distMeters.toStringAsFixed(1)}m > ${AppConfig.maxJumpMetersPer3Sec}m in ${dtSec.toStringAsFixed(1)}s)");
+          return;
+        }
+      }
+    }
+
+    _lastValidPosition = position;
+    _lastEnqueuedCapture = position.timestamp;
+    final double rawSpeed = (position.speed.isNaN || position.speed.isInfinite || position.speed < 0) ? 0.0 : position.speed;
+    final speedKmh = double.parse((rawSpeed * 3.6).toStringAsFixed(1));
+
+    int busId = _cachedBusId ?? 0;
+    if (busId == 0) {
+      final prefs = await SharedPreferences.getInstance();
+      busId = prefs.getInt("selected_bus_id") ?? 1;
+      _cachedBusId = busId;
+    }
+
+    // Every valid GPS sample is persisted locally on the DRIVER DEVICE first...
+    await OfflineGpsQueueService.enqueue(
+      busId: busId,
+      journeyId: _activeJourneyId,
+      latitude: position.latitude,
+      longitude: position.longitude,
+      speed: speedKmh,
+      accuracy: position.accuracy,
+      heading: position.heading,
+      capturedAt: position.timestamp,
+    );
+
+    // ...then uploaded without blocking the next fix (a slow network must not
+    // hold up the GPS).
+    unawaited(OfflineGpsQueueService.flushQueue(_apiService));
+
+    notifyListeners();
   }
 
   RouteDetails? _cachedRouteDetails;
@@ -376,8 +480,13 @@ class GpsBroadcastService extends ChangeNotifier {
           await prefs.setInt("active_journey_id", _activeJourneyId!);
         }
 
-        _startTimer();
-        await sendGps();
+        _cachedBusId = busId;
+        if (busId != null) {
+          await prefs.setInt("selected_bus_id", busId);
+        }
+        _lastEnqueuedCapture = null;
+        _lastValidPosition = null;
+        await _startLocationUpdates();
         notifyListeners();
       }
 
@@ -395,10 +504,12 @@ class GpsBroadcastService extends ChangeNotifier {
     final stopped = await _apiService.stopJourney();
 
     if (stopped) {
-      _timer?.cancel();
-      _timer = null;
+      await _stopLocationUpdates();
       _isBroadcasting = false;
       _activeJourneyId = null;
+      _cachedBusId = null;
+      _lastEnqueuedCapture = null;
+      _lastValidPosition = null;
 
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool("is_broadcasting", false);

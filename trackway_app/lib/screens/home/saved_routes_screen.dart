@@ -8,6 +8,7 @@ import '../../config/app_theme.dart';
 import '../../models/bus.dart';
 import '../../models/route_details.dart';
 import '../../services/api_service.dart';
+import '../../services/route_eta_service.dart';
 
 class SavedRoutesScreen extends StatefulWidget {
   final int routeId;
@@ -24,7 +25,8 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
   bool isLoading = true;
   RouteDetails? routeDetails;
   List<Bus> activeBuses = [];
-  Map<int, Map<String, dynamic>> etaMap = {};
+  RouteEtaSnapshot _etas = RouteEtaSnapshot.empty;
+  bool _isRefreshing = false;
   Map<int, LatLng> busPositions = {};
   Timer? _refreshTimer;
   int? selectedBusId;
@@ -107,6 +109,9 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
   }
 
   Future<void> loadRouteMapData() async {
+    // The 4 s timer must not stack up overlapping refreshes on a slow network.
+    if (_isRefreshing) return;
+    _isRefreshing = true;
     try {
       final routeData = await apiService.getRouteDetails(widget.routeId);
       if (routeData == null) {
@@ -120,24 +125,27 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
 
       final busesData = await apiService.searchBus("");
 
+      // Positions of running buses only, fetched in parallel.
+      final running = busesData.where((b) => b.activeJourney).toList();
+      final fixes = await Future.wait(running.map((b) => apiService.getLatestGps(b.id)));
       Map<int, LatLng> positions = {};
-      for (var b in busesData) {
-        final gps = await apiService.getLatestGps(b.id);
-        if (gps != null) {
-          positions[b.id] = LatLng(gps.latitude, gps.longitude);
+      for (int i = 0; i < running.length; i++) {
+        final gps = fixes[i];
+        if (gps != null && gps.activeJourney) {
+          final lat = gps.snappedLatitude ?? gps.latitude;
+          final lng = gps.snappedLongitude ?? gps.longitude;
+          if (lat != 0.0 || lng != 0.0) positions[running[i].id] = LatLng(lat, lng);
         }
       }
 
-      int activeBusId = selectedBusId ?? (busesData.isNotEmpty ? busesData.first.id : 7);
-      final busEtaData = await apiService.fetchBusEta(activeBusId);
-
-      if (busEtaData != null && busEtaData["stops_eta"] != null) {
-        List stopsEtaList = busEtaData["stops_eta"];
-        for (var item in stopsEtaList) {
-          int order = item["stop_order"] ?? 0;
-          etaMap[order] = item;
-        }
-      }
+      // ETAs from the bus(es) that are actually running (the selected one if
+      // it is running), instead of the first bus in the list.
+      final snap = await RouteEtaService.fetch(
+        apiService,
+        routeId: widget.routeId,
+        buses: busesData,
+        onlyBusId: selectedBusId,
+      );
 
       if (!mounted) return;
 
@@ -145,6 +153,7 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
         routeDetails = routeData;
         activeBuses = busesData;
         busPositions = positions;
+        _etas = snap;
         isLoading = false;
         errorMessage = null;
       });
@@ -155,6 +164,8 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
         isLoading = false;
         errorMessage = "Error connecting to backend server: $e";
       });
+    } finally {
+      _isRefreshing = false;
     }
   }
 
@@ -330,6 +341,7 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
           child: GestureDetector(
             onTap: () {
               setState(() => selectedBusId = bus.id);
+              loadRouteMapData();
               _mapController.move(LatLng(bLat, bLng), 14.5);
             },
             child: Column(
@@ -553,6 +565,7 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
                                 onPressed: () {
                                   if (isActive) {
                                     setState(() => selectedBusId = b.id);
+                                    loadRouteMapData();
                                     final livePos = busPositions[b.id];
                                     if (livePos != null) {
                                       _mapController.move(livePos, 14.5);
@@ -626,11 +639,9 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
                       ...List.generate(routeDetails!.stops.length, (index) {
                         final stop = routeDetails!.stops[index];
                         final stopOrder = index + 1;
-                        String? etaText;
-                        if (etaMap.containsKey(stopOrder)) {
-                          etaText = etaMap[stopOrder]!["eta_text"];
-                        }
-                        final isPassed = etaText == "Passed";
+                        final stopEta = _etas.forStop(stopId: stop.id, stopOrder: stopOrder);
+                        final String? etaText = stopEta?.text;
+                        final isPassed = stopEta?.isDeparted ?? false;
 
                         return Container(
                           margin: const EdgeInsets.only(bottom: 8),
@@ -667,7 +678,9 @@ class _SavedRoutesScreenState extends State<SavedRoutesScreen> {
                               style: const TextStyle(fontSize: 10, color: AppTheme.textSecondary),
                             ),
                             trailing: Text(
-                              isPassed ? "Departed" : (etaText ?? "AI ETA"),
+                              isPassed
+                                  ? "Departed"
+                                  : (etaText ?? (_etas.activeBusCount == 0 ? "No bus running" : "AI ETA")),
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.bold,

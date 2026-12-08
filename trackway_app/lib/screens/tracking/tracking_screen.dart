@@ -422,30 +422,44 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                   ),
                                                   child: const Icon(Icons.speed_rounded, color: AppTheme.primaryEmerald, size: 26),
                                                 ),
-                                                const SizedBox(width: 14),
-                                                ValueListenableBuilder(
-                                                  valueListenable: _engine.gpsLocationNotifier,
-                                                  builder: (context, gps, _) {
-                                                    return Column(
-                                                      crossAxisAlignment: CrossAxisAlignment.start,
-                                                      children: [
-                                                        Text(
-                                                          "${gps?.speed ?? 0.0} km/h",
-                                                          style: const TextStyle(
-                                                            fontWeight: FontWeight.w800,
-                                                            fontSize: 20,
-                                                            color: AppTheme.textPrimary,
+                                                const SizedBox(width: 12),
+                                                Expanded(
+                                                  child: ValueListenableBuilder(
+                                                    valueListenable: _engine.gpsLocationNotifier,
+                                                    builder: (context, gps, _) {
+                                                      return Column(
+                                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                                        children: [
+                                                          FittedBox(
+                                                            fit: BoxFit.scaleDown,
+                                                            alignment: Alignment.centerLeft,
+                                                            child: ValueListenableBuilder<double>(
+                                                              valueListenable: _engine.speedKmhNotifier,
+                                                              builder: (context, speedKmh, _) {
+                                                                return Text(
+                                                                  "${speedKmh.toStringAsFixed(0)} km/h",
+                                                                  maxLines: 1,
+                                                                  style: const TextStyle(
+                                                                    fontWeight: FontWeight.w800,
+                                                                    fontSize: 20,
+                                                                    color: AppTheme.textPrimary,
+                                                                  ),
+                                                                );
+                                                              },
+                                                            ),
                                                           ),
-                                                        ),
-                                                        Text(
-                                                          etaData?['direction_name'] ?? etaData?['route_name'] ?? 'Thaliparamba to Cherupuzha',
-                                                          style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12, fontWeight: FontWeight.w500),
-                                                        ),
-                                                      ],
-                                                    );
-                                                  },
+                                                          Text(
+                                                            etaData?['direction_name'] ?? etaData?['route_name'] ?? 'Thaliparamba to Cherupuzha',
+                                                            maxLines: 1,
+                                                            overflow: TextOverflow.ellipsis,
+                                                            style: const TextStyle(color: AppTheme.textSecondary, fontSize: 12, fontWeight: FontWeight.w500),
+                                                          ),
+                                                        ],
+                                                      );
+                                                    },
+                                                  ),
                                                 ),
-                                                const Spacer(),
+                                                const SizedBox(width: 8),
 
                                                 // Signal Status Badge
                                                 ValueListenableBuilder<String>(
@@ -468,7 +482,11 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                         ? confidenceText
                                                         : (isOffline ? "Live updates paused" : (isStale ? "Signal weak" : confidenceText));
 
-                                                    return Column(
+                                                    return ConstrainedBox(
+                                                      constraints: BoxConstraints(
+                                                        maxWidth: MediaQuery.of(context).size.width * 0.4,
+                                                      ),
+                                                      child: Column(
                                                       crossAxisAlignment: CrossAxisAlignment.end,
                                                       children: [
                                                         Container(
@@ -483,12 +501,16 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                             children: [
                                                               CircleAvatar(radius: 3.5, backgroundColor: badgeColor),
                                                               const SizedBox(width: 6),
-                                                              Text(
-                                                                badgeText,
-                                                                style: TextStyle(
-                                                                  color: badgeColor,
-                                                                  fontWeight: FontWeight.w800,
-                                                                  fontSize: 10,
+                                                              Flexible(
+                                                                child: Text(
+                                                                  badgeText,
+                                                                  maxLines: 1,
+                                                                  overflow: TextOverflow.ellipsis,
+                                                                  style: TextStyle(
+                                                                    color: badgeColor,
+                                                                    fontWeight: FontWeight.w800,
+                                                                    fontSize: 10,
+                                                                  ),
                                                                 ),
                                                               ),
                                                             ],
@@ -497,9 +519,12 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                         const SizedBox(height: 4),
                                                         Text(
                                                           subText,
+                                                          maxLines: 1,
+                                                          overflow: TextOverflow.ellipsis,
                                                           style: const TextStyle(fontSize: 10, color: AppTheme.textMuted, fontWeight: FontWeight.bold),
                                                         ),
                                                       ],
+                                                      ),
                                                     );
                                                   },
                                                 ),
@@ -621,6 +646,10 @@ class _TrackingScreenState extends State<TrackingScreen> with SingleTickerProvid
                                                                   subtitleText = "Arriving Now";
                                                                 } else if (arrivalTime.isNotEmpty && arrivalTime != "Passed" && arrivalTime != "Now") {
                                                                   subtitleText = "ETA: $etaText ($arrivalTime)";
+                                                                }
+                                                                // Honest ETA range (conformal): 9 in 10 buses arrive inside it.
+                                                                if (isNext && !isDeparted && !isArriving && s["eta_range_calibrated"] == true) {
+                                                                  subtitleText = "$subtitleText \u2022 90% sure";
                                                                 }
 
                                                                 return Text(
